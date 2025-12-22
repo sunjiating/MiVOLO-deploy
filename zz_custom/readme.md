@@ -1,0 +1,158 @@
+## 实现思路
+
+1. **分析原始 PyTorch 推理脚本与模型结构**  
+   - 阅读 `zz_minolov2_infer.py`、HuggingFace `modeling_mivolo.py` 与 `mivolo/data/misc.py`，明确模型需要 6 通道输入（人脸+人身）、输出为 `[gender_logits, age_norm]`。  
+   - 复用官方 `AutoModelForImageClassification` 和 `AutoImageProcessor` 进行参考推理，作为日后精度对比基线。
+
+2. **Safetensors → ONNX**  
+   - 编写 `zz_custom/scripts/export_to_onnx.py`，以 concat 后的单输入形式导出，方便下游推理。  
+   - 通过脚本参数（opset、precision、batch 等）兼容不同导出需求。
+
+3. **ONNX → TensorRT**  
+   - 使用 `/usr/local/tensorrt/TensorRT-10.12.0.36/bin/trtexec` 生成 FP16 engine，设置动态 batch profile。  
+   - 该 engine 作为 C++ 推理的核心载荷。
+
+4. **C++ 推理工程**  
+   - 在 `zz_custom/cpp` 中实现三部分：  
+     - `preprocess`: 复现 Python letterbox/归一化逻辑；  
+     - `postprocess`: logits→年龄/性别；  
+     - `trt_runner`: 封装 TensorRT runtime、内存管理与 enqueueV3。  
+   - 通过 CMake + OpenCV + TensorRT 编译即可得到可执行程序 `mivolo_trt`。
+
+## 过程中的问题 & 解决方式（含尝试与原理）
+
+1. **`aten::col2im` / `fold` 导出失败**  
+   - **现象**：`torch.onnx.export` 直接报错 `Exporting the operator 'aten::col2im'... not supported`。  
+   - **尝试**：  
+     - 升级 opset=18 仍然不支持；  
+     - 在脚本里注册自定义 symbolic（`register_custom_op_symbolic`）可生成 ONNX `Col2Im` 节点，但 TensorRT 解析时报 `checkCol2Im` 错误，因为其 parser 根本不了解该 op。  
+   - **最终方案**：完全避开 `col2im/fold`，按照其数学定义实现：  
+     1) 先把 `[B, C*k*k, L]` reshape 成 `[B*C, k*k, h_out, w_out]`；  
+     2) 用常量权重（one-hot kernel）做 `conv_transpose2d`，把每个 patch 投射回空间；  
+     3) 再对 `k*k` 个通道求和还原原始 feature map。  
+     - 该方法只依赖标准 `ConvTranspose`，TensorRT/ONNX 均原生支持，从根源上规避 `Col2Im`。
+
+2. **替代 `fold` 后出现行列错位**  
+   - **现象**：在 stride>1 的配置下，conv_transpose 的输出比目标大/小 1 像素，PyTorch/ONNX 精度验收失败。  
+   - **尝试**：  
+     - 直接裁剪为目标大小（简单但会丢失尾部 patch）；  
+     - 调整 padding，但步长组合较多，难以穷举。  
+   - **最终方案**：根据 `fold` 公式计算 `expected_h/w`，再推导出多余的 `extra_h/w`，用 `output_padding` 精确补偿；若仍有差异，则对末尾像素进行裁剪/补零，使其与 `output_size` 完全一致。这样在所有 kernel/stride=2/3 的组合下都和官方 `fold` 对齐。
+
+3. **ScatterND “重复索引” 警告**  
+   - **现象**：OnnxRuntime 跑对齐脚本时刷屏警告，怀疑后续某些 runtime 可能默认拒绝。  
+   - **尝试**：  
+     - 分析生成的 ONNX，ScatterND 都来自 `rel_logits_1d` 的 padding 逻辑；  
+     - 查文档发现 reduction='none' 在重复 index 时行为未定义。  
+   - **最终方案**：提供 `patch_scatternd.py` 脚本，可在导出后将 attribute 改为 `add`。原理是 TensorRT/ORT 都支持 `reduction=add`，并且此算子本身就是做偏移累加，与算法含义一致。默认版本没改以避免额外算子，但如部署平台更严格可随时运行补丁脚本。
+
+4. **TensorRT 10 API 变动造成崩溃**  
+   - **问题**：老版本写法通过 `getBindingIndex()`+`enqueueV2()` 提交任务，但 10.x 之后相关接口标记弃用甚至移除。  
+   - **尝试**：  
+     - 先是用老写法编译，运行时直接崩溃（方法不存在）；  
+     - 尝试混合新旧 API 结果更混乱。  
+   - **最终方案**：完全遵循 10.x 的 “tensor 名称绑定” 模式：  
+     1) 通过 `ICudaEngine::getTensorDataType/getTensorShape` 拿到张量信息；  
+     2) 每次推理前用 `IExecutionContext::setInputShape` 设定 batch 维；  
+     3) 用 `setTensorAddress` 绑定 GPU buffer；  
+     4) 统一调用 `enqueueV3(stream)` 执行。  
+     - 这样既兼容动态 batch，又避免未来版本继续失效。
+
+5. **类型精度对齐**  
+   - **难点**：engine 多为 FP16，但 Python baseline 是 FP32，直接比对会有 1e-2 等级误差。  
+   - **尝试**：  
+     - 在 C++ 中检测 `DataType`，若为 FP16 则手动转换 float→half（`__float2half`）后再复制，输出同理；  
+     - 增加 `compare_pytorch_onnx.py` 和 `validate_cpp_vs_pytorch.py` 两段脚本做数值回归。  
+   - **结果**：ONNX 对比最大绝对误差约 2.8e-5，C++ 年龄差 ~0.003 岁，性别概率一致，满足业务需求。
+
+## 方向是否有调整
+
+- 初期尝试保留原有 `fold` 运算，注册 `aten::col2im` symbolic；但因 TensorRT 缺少该算子且实现复杂，遂调整为直接替换 `fold` 的实现方式。  
+- 其余 pipeline（ONNX→TensorRT→C++）沿着既定计划推进，无需大幅转向。
+
+## 最终实现总结
+
+- 交付内容全部集中在 `/workspace/zz_custom`：  
+  - `mivolo_fp32.onnx` / `mivolo_fp16.plan`：导出的模型与 TensorRT engine；  
+  - `scripts/`：导出、对比、patch、验证等全部脚本；  
+  - `cpp/`：可编译的 C++ 推理工程；  
+  - `cpp_prediction.json`：示例运行结果；  
+  - `readme.md`：即本文档。  
+- 通过脚本化方式一次性复现整条链路，可直接用于批量部署或集成 CI。
+
+## 使用手册
+
+### 1. 准备环境
+
+- 确保已安装：Python 3.10、PyTorch 2.5+、Transformers、OpenCV（Python/C++）、TensorRT 10.12（`/usr/local/tensorrt/TensorRT-10.12.0.36`）、CUDA 12.  
+- C++ 编译依赖：`cmake >= 3.18`、`g++ 11`、`pkg-config`。
+
+### 2. 导出 ONNX
+
+```bash
+python3 zz_custom/scripts/export_to_onnx.py \
+    --model-path /workspace/models/models--iitolstykh--mivolo_v2/snapshots/00f6ed75cf0ad92d65248426477b14e205bcb4d1 \
+    --precision fp32 \
+    --output /workspace/zz_custom/mivolo_fp32.onnx
+```
+
+可选参数：`--precision fp16`、`--static-batch`、`--batch-size` 等。
+
+### 3. 生成 TensorRT Engine
+
+```bash
+LD_LIBRARY_PATH=/usr/local/tensorrt/TensorRT-10.12.0.36/lib:$LD_LIBRARY_PATH \
+/usr/local/tensorrt/TensorRT-10.12.0.36/bin/trtexec \
+    --onnx=/workspace/zz_custom/mivolo_fp32.onnx \
+    --saveEngine=/workspace/zz_custom/mivolo_fp16.plan \
+    --fp16 \
+    --minShapes=concat_input:1x6x384x384 \
+    --optShapes=concat_input:1x6x384x384 \
+    --maxShapes=concat_input:4x6x384x384
+```
+
+### 4. 编译 C++ 推理程序
+
+```bash
+cmake -S zz_custom/cpp -B zz_custom/cpp/build
+cmake --build zz_custom/cpp/build -j
+```
+
+输出二进制：`zz_custom/cpp/build/mivolo_trt`。
+
+### 5. 运行 C++ 推理
+
+```bash
+LD_LIBRARY_PATH=/usr/local/tensorrt/TensorRT-10.12.0.36/lib:$LD_LIBRARY_PATH \
+./zz_custom/cpp/build/mivolo_trt \
+    --engine /workspace/zz_custom/mivolo_fp16.plan \
+    --image /workspace/MCDNOHA_SP001.jpg \
+    --face 625 46 686 121 \
+    --body 534 16 790 559 \
+    --output /workspace/zz_custom/cpp_prediction.json
+```
+
+输出示例（打印+JSON）：
+```
+Predicted age: 35.9507
+Predicted gender: female (99.72%)
+```
+
+### 6. 精度验证
+
+- **PyTorch vs ONNX**：
+  ```bash
+  python3 zz_custom/scripts/compare_pytorch_onnx.py
+  ```
+- **PyTorch vs C++ (JSON)**：
+  ```bash
+  python3 zz_custom/scripts/validate_cpp_vs_pytorch.py
+  ```
+
+### 7. 其他工具
+
+- `patch_scatternd.py`：如需把 ONNX 中所有 ScatterND 的 reduction 统一设为 `add`，可执行：  
+  ```bash
+  python3 zz_custom/scripts/patch_scatternd.py --onnx /workspace/zz_custom/mivolo_fp32.onnx
+  ```
+

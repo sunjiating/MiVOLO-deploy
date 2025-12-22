@@ -56,6 +56,8 @@ target/
 # PyTorch weights
 *.tar
 *.pth
+*.onnx
+*.plan
 *.pt
 *.torch
 *.gz

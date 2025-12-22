@@ -2,8 +2,6 @@ from transformers import AutoModelForImageClassification, AutoConfig, AutoImageP
 import torch
 import cv2
 import numpy as np
-import requests
-
 model_path = "/workspace/models/models--iitolstykh--mivolo_v2/snapshots/00f6ed75cf0ad92d65248426477b14e205bcb4d1"
 
 # load model and image processor
@@ -11,10 +9,8 @@ config = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
 mivolo_model = AutoModelForImageClassification.from_pretrained(model_path, trust_remote_code=True, torch_dtype=torch.float16)
 image_processor = AutoImageProcessor.from_pretrained(model_path, trust_remote_code=True)
 
-# download test image
-resp = requests.get('https://variety.com/wp-content/uploads/2023/04/MCDNOHA_SP001.jpg')
-arr = np.asarray(bytearray(resp.content), dtype=np.uint8)
-image = cv2.imdecode(arr, -1)
+# load test image
+image = cv2.imread('/workspace/MCDNOHA_SP001.jpg')
 
 # face crops
 x1, y1, x2, y2 = [625,  46, 686, 121]

@@ -20,6 +20,7 @@ add_executable(mivolo_trt
     src/trt_runner.cpp
     src/preprocess.cpp
     src/postprocess.cpp
+    src/yolo_detector_trt.cpp
 )
 target_include_directories(mivolo_trt PRIVATE
     ${TENSORRT_INCLUDE_DIR}

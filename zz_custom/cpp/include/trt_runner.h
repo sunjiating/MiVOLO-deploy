@@ -14,13 +14,15 @@ public:
 
 class TrtRunner {
 public:
-    explicit TrtRunner(const std::string& engine_path);
+    TrtRunner(const std::string& engine_path, std::string input_name = "concat_input", std::string output_name = "logits");
     ~TrtRunner();
 
     std::vector<float> infer(const std::vector<float>& input, int batch_size);
     int channel_count() const { return channel_count_; }
     int input_height() const { return height_; }
     int input_width() const { return width_; }
+    const nvinfer1::Dims& input_dims() const { return input_dims_; }
+    const nvinfer1::Dims& output_dims() const { return output_dims_; }
 
 private:
     void allocate_workspace(size_t input_bytes, size_t output_bytes);
@@ -43,6 +45,6 @@ private:
     int channel_count_{0};
     int height_{0};
     int width_{0};
-    const std::string input_name_{"concat_input"};
-    const std::string output_name_{"logits"};
+    std::string input_name_;
+    std::string output_name_;
 };

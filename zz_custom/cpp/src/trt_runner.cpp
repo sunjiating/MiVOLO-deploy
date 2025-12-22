@@ -8,6 +8,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -90,7 +91,8 @@ void TrtLogger::log(Severity severity, const char* msg) noexcept {
     }
 }
 
-TrtRunner::TrtRunner(const std::string& engine_path) {
+TrtRunner::TrtRunner(const std::string& engine_path, std::string input_name, std::string output_name)
+    : input_name_(std::move(input_name)), output_name_(std::move(output_name)) {
     auto engine_data = load_file(engine_path);
     runtime_ = nvinfer1::createInferRuntime(logger_);
     if (!runtime_) {

@@ -1,0 +1,3 @@
+# image_path             face_box(x1 y1 x2 y2)   body_box(x1 y1 x2 y2)
+/workspace/MCDNOHA_SP001.jpg  625 46 686 121   534 16 790 559
+/workspace/jennifer_lawrence.jpg 625 46 686 121   534 16 790 559

@@ -84,10 +84,20 @@
 
 ### 1. 准备环境
 
-- 确保已安装：Python 3.10、PyTorch 2.5+、Transformers、OpenCV（Python/C++）、TensorRT 10.12（`/usr/local/tensorrt/TensorRT-10.12.0.36`）、CUDA 12.  
-- C++ 编译依赖：`cmake >= 3.18`、`g++ 11`、`pkg-config`。
+- Python 3.10、PyTorch 2.5+、Transformers、OpenCV（Python/C++）、TensorRT 10.12、CUDA 12。  
+- C++ 依赖：`cmake >= 3.18`、`g++ 11`、`pkg-config`。
 
-### 2. 导出 ONNX
+### 2. 数据列表格式
+
+`mivolo_trt` 支持从文本列表批量读取样本（空行、`#` 注释自动忽略），每行格式：
+
+```
+/path/to/img.jpg face_x1 face_y1 face_x2 face_y2 body_x1 body_y1 body_x2 body_y2
+```
+
+推理时若最后一批不足 `--batch`，不会复制补齐，而是按剩余真实数量执行。
+
+### 3. 导出 ONNX
 
 ```bash
 python3 zz_custom/scripts/export_to_onnx.py \
@@ -96,9 +106,9 @@ python3 zz_custom/scripts/export_to_onnx.py \
     --output /workspace/zz_custom/mivolo_fp32.onnx
 ```
 
-可选参数：`--precision fp16`、`--static-batch`、`--batch-size` 等。
+可选 `--precision fp16`、`--static-batch` 等参数。
 
-### 3. 生成 TensorRT Engine
+### 4. 生成 TensorRT Engine
 
 ```bash
 LD_LIBRARY_PATH=/usr/local/tensorrt/TensorRT-10.12.0.36/lib:$LD_LIBRARY_PATH \
@@ -107,20 +117,22 @@ LD_LIBRARY_PATH=/usr/local/tensorrt/TensorRT-10.12.0.36/lib:$LD_LIBRARY_PATH \
     --saveEngine=/workspace/zz_custom/mivolo_fp16.plan \
     --fp16 \
     --minShapes=concat_input:1x6x384x384 \
-    --optShapes=concat_input:1x6x384x384 \
-    --maxShapes=concat_input:4x6x384x384
+    --optShapes=concat_input:4x6x384x384 \
+    --maxShapes=concat_input:8x6x384x384
 ```
 
-### 4. 编译 C++ 推理程序
+### 5. 编译 C++ 程序
 
 ```bash
 cmake -S zz_custom/cpp -B zz_custom/cpp/build
 cmake --build zz_custom/cpp/build -j
 ```
 
-输出二进制：`zz_custom/cpp/build/mivolo_trt`。
+产出 `mivolo_trt`（推理）与 `mivolo_benchmark`（性能测试）。
 
-### 5. 运行 C++ 推理
+### 6. 运行 C++ 推理
+
+单样本（可选 `--batch N`，不足 N 时仍只会推理实际数量）：
 
 ```bash
 LD_LIBRARY_PATH=/usr/local/tensorrt/TensorRT-10.12.0.36/lib:$LD_LIBRARY_PATH \
@@ -132,27 +144,46 @@ LD_LIBRARY_PATH=/usr/local/tensorrt/TensorRT-10.12.0.36/lib:$LD_LIBRARY_PATH \
     --output /workspace/zz_custom/cpp_prediction.json
 ```
 
-输出示例（打印+JSON）：
+多 Batch（文本列表）示例：
+
+```bash
+LD_LIBRARY_PATH=/usr/local/tensorrt/TensorRT-10.12.0.36/lib:$LD_LIBRARY_PATH \
+./zz_custom/cpp/build/mivolo_trt \
+    --engine /workspace/zz_custom/mivolo_fp16.plan \
+    --list /workspace/samples.txt \
+    --batch 8 \
+    --output /workspace/zz_custom/batch_results.json
 ```
-Predicted age: 35.9507
-Predicted gender: female (99.72%)
+
+`samples.txt` 示例：
+
+```
+# image_path             face_box(x1 y1 x2 y2)   body_box(x1 y1 x2 y2)
+/workspace/MCDNOHA_SP001.jpg  625 46 686 121   534 16 790 559
+/workspace/images/sample2.jpg 210 35 280 120   150 20 320 480
 ```
 
-### 6. 精度验证
+如果列表总量不是 8 的倍数，最后一批会以真实样本数量（无复制）完成推理。
 
-- **PyTorch vs ONNX**：
-  ```bash
-  python3 zz_custom/scripts/compare_pytorch_onnx.py
-  ```
-- **PyTorch vs C++ (JSON)**：
-  ```bash
-  python3 zz_custom/scripts/validate_cpp_vs_pytorch.py
-  ```
+### 7. Benchmark
 
-### 7. 其他工具
+```bash
+LD_LIBRARY_PATH=/usr/local/tensorrt/TensorRT-10.12.0.36/lib:$LD_LIBRARY_PATH \
+./zz_custom/cpp/build/mivolo_benchmark \
+    --engine /workspace/zz_custom/mivolo_fp16.plan \
+    --image /workspace/MCDNOHA_SP001.jpg \
+    --face 625 46 686 121 \
+    --body 534 16 790 559 \
+    --batch 8 --warmup 10 --iters 100
+```
 
-- `patch_scatternd.py`：如需把 ONNX 中所有 ScatterND 的 reduction 统一设为 `add`，可执行：  
-  ```bash
-  python3 zz_custom/scripts/patch_scatternd.py --onnx /workspace/zz_custom/mivolo_fp32.onnx
-  ```
+Benchmark 模式会将同一张图复制成 `batch` 份，确保每轮都以满批尺寸运行，用于评估稳定吞吐；输出包含 P90 延迟、FPS、平均前处理/模型/后处理耗时。
 
+### 8. 精度验证
+
+- ONNX vs PyTorch：`python3 zz_custom/scripts/compare_pytorch_onnx.py`  
+- C++ vs PyTorch：`python3 zz_custom/scripts/validate_cpp_vs_pytorch.py`
+
+### 9. 其他工具
+
+- `patch_scatternd.py`：`python3 zz_custom/scripts/patch_scatternd.py --onnx /workspace/zz_custom/mivolo_fp32.onnx`

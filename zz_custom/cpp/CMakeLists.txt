@@ -15,12 +15,23 @@ set(TENSORRT_LIBRARY_DIR ${TENSORRT_ROOT}/lib)
 find_library(TENSORRT_LIB nvinfer HINTS ${TENSORRT_LIBRARY_DIR} REQUIRED)
 find_library(TENSORRT_PLUGIN_LIB nvinfer_plugin HINTS ${TENSORRT_LIBRARY_DIR} REQUIRED)
 
-add_executable(mivolo_trt
-    src/main.cpp
+set(MIVOLO_COMMON_SRCS
     src/trt_runner.cpp
     src/preprocess.cpp
     src/postprocess.cpp
+    src/dataset.cpp
 )
+
+add_executable(mivolo_trt
+    src/main.cpp
+    ${MIVOLO_COMMON_SRCS}
+)
+
+add_executable(mivolo_benchmark
+    src/benchmark.cpp
+    ${MIVOLO_COMMON_SRCS}
+)
+
 target_include_directories(mivolo_trt PRIVATE
     ${TENSORRT_INCLUDE_DIR}
     ${OpenCV_INCLUDE_DIRS}
@@ -28,9 +39,19 @@ target_include_directories(mivolo_trt PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 
-target_link_libraries(mivolo_trt PRIVATE
+target_include_directories(mivolo_benchmark PRIVATE
+    ${TENSORRT_INCLUDE_DIR}
+    ${OpenCV_INCLUDE_DIRS}
+    ${CUDAToolkit_INCLUDE_DIRS}
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+
+set(MIVOLO_LINK_LIBS
     ${OpenCV_LIBS}
     ${TENSORRT_LIB}
     ${TENSORRT_PLUGIN_LIB}
     CUDA::cudart
 )
+
+target_link_libraries(mivolo_trt PRIVATE ${MIVOLO_LINK_LIBS})
+target_link_libraries(mivolo_benchmark PRIVATE ${MIVOLO_LINK_LIBS})

@@ -78,3 +78,21 @@ std::vector<float> stack_face_body(const std::vector<float>& face, const std::ve
     std::copy(body.begin(), body.end(), stacked.begin() + half);
     return stacked;
 }
+
+std::vector<float> preprocess_pair(
+    const cv::Mat& image,
+    const BoundingBox& face_box,
+    const BoundingBox& body_box,
+    const ImageProcessorConfig& cfg) {
+    auto face_tensor = preprocess_crop(image, face_box, cfg);
+    auto body_tensor = preprocess_crop(image, body_box, cfg);
+    return stack_face_body(face_tensor, body_tensor);
+}
+
+std::vector<float> preprocess_sample(const SampleEntry& entry, const ImageProcessorConfig& cfg) {
+    cv::Mat image = cv::imread(entry.image_path);
+    if (image.empty()) {
+        throw std::runtime_error("Failed to load image: " + entry.image_path);
+    }
+    return preprocess_pair(image, entry.face_box, entry.body_box, cfg);
+}

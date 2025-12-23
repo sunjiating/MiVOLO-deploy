@@ -1,3 +1,4 @@
+#include "dataset.h"
 #include "postprocess.h"
 #include "preprocess.h"
 #include "trt_runner.h"
@@ -14,13 +15,17 @@ struct CliOptions {
     std::string image_path;
     BoundingBox face_box;
     BoundingBox body_box;
+    std::string list_path;
     std::string output_path;
     bool has_output{false};
+    int batch_size{1};
 };
 
 std::string usage() {
-    return "Usage: mivolo_trt --engine ENGINE.plan --image IMAGE.jpg "
-           "--face x1 y1 x2 y2 --body x1 y1 x2 y2 [--output result.json]";
+    return "Usage:\n"
+           "  Single: mivolo_trt --engine ENGINE.plan --image IMAGE.jpg --face x1 y1 x2 y2 --body x1 y1 x2 y2 "
+           "[--batch N] [--output file]\n"
+           "  List:   mivolo_trt --engine ENGINE.plan --list samples.txt [--batch N] [--output file]";
 }
 
 BoundingBox parse_box(char** argv, int start) {
@@ -46,9 +51,13 @@ CliOptions parse_args(int argc, char** argv) {
         } else if (arg == "--body" && i + 4 < argc) {
             opts.body_box = parse_box(argv, i + 1);
             i += 4;
+        } else if (arg == "--list" && i + 1 < argc) {
+            opts.list_path = argv[++i];
         } else if (arg == "--output" && i + 1 < argc) {
             opts.output_path = argv[++i];
             opts.has_output = true;
+        } else if (arg == "--batch" && i + 1 < argc) {
+            opts.batch_size = std::stoi(argv[++i]);
         } else if (arg == "--help") {
             std::cout << usage() << std::endl;
             std::exit(0);
@@ -56,22 +65,44 @@ CliOptions parse_args(int argc, char** argv) {
             throw std::runtime_error("Unknown or incomplete argument: " + arg);
         }
     }
-    if (opts.engine_path.empty() || opts.image_path.empty() || !opts.face_box.is_valid() || !opts.body_box.is_valid()) {
-        throw std::runtime_error("Missing required arguments.\n" + usage());
+    if (opts.engine_path.empty()) {
+        throw std::runtime_error("Missing --engine argument.\n" + usage());
+    }
+    bool use_list = !opts.list_path.empty();
+    if (use_list && (!opts.image_path.empty() || opts.face_box.is_valid() || opts.body_box.is_valid())) {
+        std::cerr << "Warning: --list provided, ignoring --image/--face/--body arguments.\n";
+    }
+    if (opts.batch_size <= 0) {
+        throw std::runtime_error("--batch must be a positive integer.");
+    }
+    if (!use_list) {
+        if (opts.image_path.empty() || !opts.face_box.is_valid() || !opts.body_box.is_valid()) {
+            throw std::runtime_error("Missing required single-sample arguments.\n" + usage());
+        }
     }
     return opts;
 }
 
-void write_json(const PredictionResult& result, const std::string& path) {
+void write_json(const std::vector<PredictionResult>& results, const std::vector<SampleEntry>& entries, const std::string& path) {
     std::ofstream out(path);
     if (!out) {
         throw std::runtime_error("Failed to open output file: " + path);
     }
-    out << "{\n";
-    out << "  \"age\": " << result.age << ",\n";
-    out << "  \"gender_label\": \"" << result.gender_label << "\",\n";
-    out << "  \"gender_probability\": " << result.gender_probability << "\n";
-    out << "}\n";
+    out << "[\n";
+    for (size_t i = 0; i < results.size(); ++i) {
+        const auto& res = results[i];
+        out << "  {\n";
+        out << "    \"image\": \"" << entries[i].image_path << "\",\n";
+        out << "    \"age\": " << res.age << ",\n";
+        out << "    \"gender_label\": \"" << res.gender_label << "\",\n";
+        out << "    \"gender_probability\": " << res.gender_probability << "\n";
+        out << "  }";
+        if (i + 1 != results.size()) {
+            out << ",";
+        }
+        out << "\n";
+    }
+    out << "]\n";
 }
 
 int main(int argc, char** argv) {
@@ -80,28 +111,50 @@ int main(int argc, char** argv) {
         if (!std::filesystem::exists(opts.engine_path)) {
             throw std::runtime_error("Engine file not found: " + opts.engine_path);
         }
-        cv::Mat image = cv::imread(opts.image_path);
-        if (image.empty()) {
-            throw std::runtime_error("Failed to load image: " + opts.image_path);
+
+        std::vector<SampleEntry> entries;
+        if (!opts.list_path.empty()) {
+            entries = load_sample_list(opts.list_path);
+        } else {
+            entries.push_back({opts.image_path, opts.face_box, opts.body_box});
         }
 
         ImageProcessorConfig proc_cfg;
-        auto face_tensor = preprocess_crop(image, opts.face_box, proc_cfg);
-        auto body_tensor = preprocess_crop(image, opts.body_box, proc_cfg);
-        auto input_tensor = stack_face_body(face_tensor, body_tensor);
-
-        TrtRunner runner(opts.engine_path);
-        auto logits = runner.infer(input_tensor, 1);
-
         PostprocessConfig post_cfg;
-        auto prediction = postprocess_logits(logits, post_cfg);
+        TrtRunner runner(opts.engine_path);
 
-        std::cout << "Predicted age: " << prediction.age << "\n";
-        std::cout << "Predicted gender: " << prediction.gender_label << " (" << prediction.gender_probability * 100.0f << "%)\n";
+        std::vector<PredictionResult> predictions;
+        std::vector<SampleEntry> ordered_entries;
+        const int target_batch = std::max(1, opts.batch_size);
+        size_t index = 0;
+
+        while (index < entries.size()) {
+            size_t current_batch = std::min(static_cast<size_t>(target_batch), entries.size() - index);
+            std::vector<float> batched_input;
+            batched_input.reserve(current_batch * 6 * proc_cfg.input_size * proc_cfg.input_size);
+            for (size_t j = 0; j < current_batch; ++j) {
+                const auto& entry = entries[index + j];
+                auto tensor = preprocess_sample(entry, proc_cfg);
+                batched_input.insert(batched_input.end(), tensor.begin(), tensor.end());
+                ordered_entries.push_back(entry);
+            }
+
+            auto logits = runner.infer(batched_input, static_cast<int>(current_batch));
+            size_t stride = logits.size() / current_batch;
+            for (size_t j = 0; j < current_batch; ++j) {
+                std::vector<float> sample_logits(logits.begin() + j * stride, logits.begin() + (j + 1) * stride);
+                auto result = postprocess_logits(sample_logits, post_cfg);
+                predictions.push_back(result);
+                const auto& entry = entries[index + j];
+                std::cout << "[" << entry.image_path << "] age: " << result.age << ", gender: " << result.gender_label
+                          << " (" << result.gender_probability * 100.0f << "%)\n";
+            }
+            index += current_batch;
+        }
 
         if (opts.has_output) {
-            write_json(prediction, opts.output_path);
-            std::cout << "Saved result to " << opts.output_path << std::endl;
+            write_json(predictions, ordered_entries, opts.output_path);
+            std::cout << "Saved results to " << opts.output_path << std::endl;
         }
     } catch (const std::exception& ex) {
         std::cerr << "Error: " << ex.what() << std::endl;

@@ -2,19 +2,9 @@
 
 #include <array>
 #include <opencv2/core.hpp>
-#include <string>
 #include <vector>
 
-struct BoundingBox {
-    int x1{};
-    int y1{};
-    int x2{};
-    int y2{};
-
-    bool is_valid() const {
-        return x2 > x1 && y2 > y1;
-    }
-};
+#include "types.h"
 
 struct ImageProcessorConfig {
     int input_size{384};
@@ -25,3 +15,11 @@ struct ImageProcessorConfig {
 std::vector<float> preprocess_crop(const cv::Mat& image, const BoundingBox& box, const ImageProcessorConfig& cfg);
 
 std::vector<float> stack_face_body(const std::vector<float>& face, const std::vector<float>& body);
+
+std::vector<float> preprocess_pair(
+    const cv::Mat& image,
+    const BoundingBox& face_box,
+    const BoundingBox& body_box,
+    const ImageProcessorConfig& cfg);
+
+std::vector<float> preprocess_sample(const SampleEntry& entry, const ImageProcessorConfig& cfg);

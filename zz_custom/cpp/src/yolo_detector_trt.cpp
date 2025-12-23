@@ -1,6 +1,7 @@
 #include "yolo_detector_trt.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <numeric>
 #include <stdexcept>
@@ -125,30 +126,21 @@ std::vector<Detection> YoloDetectorTrt::apply_nms(const std::vector<Detection>& 
     return result;
 }
 
-std::vector<Detection> YoloDetectorTrt::decode(const std::vector<float>& output, const LetterboxInfo& info, const cv::Size& original) const {
-    const nvinfer1::Dims& dims = runner_.output_dims();
-    if (dims.nbDims != 3) {
-        throw std::runtime_error("Unexpected YOLO output rank");
-    }
-    const int stride = dims.d[2];
-    const int feature_channels = dims.d[1];
-    if (feature_channels < 4 + num_classes_) {
-        throw std::runtime_error("YOLO output channel count is smaller than expected");
-    }
-
+std::vector<Detection> YoloDetectorTrt::decode_single(const float* base, int stride, const LetterboxInfo& info, const cv::Size& original) const {
+    const int feature_channels = 4 + num_classes_;
     std::vector<Detection> detections;
     detections.reserve(stride);
 
     for (int idx = 0; idx < stride; ++idx) {
-        const float x_center = output[idx];
-        const float y_center = output[idx + stride];
-        const float width = output[idx + 2 * stride];
-        const float height = output[idx + 3 * stride];
+        const float x_center = base[idx];
+        const float y_center = base[idx + stride];
+        const float width = base[idx + 2 * stride];
+        const float height = base[idx + 3 * stride];
 
         float best_score = -1.0f;
         int best_class = -1;
         for (int cls = 0; cls < num_classes_; ++cls) {
-            const float score = output[idx + (4 + cls) * stride];
+            const float score = base[idx + (4 + cls) * stride];
             if (score > best_score) {
                 best_score = score;
                 best_class = cls;
@@ -191,18 +183,65 @@ std::vector<Detection> YoloDetectorTrt::decode(const std::vector<float>& output,
     return apply_nms(detections);
 }
 
-std::vector<Detection> YoloDetectorTrt::detect(const cv::Mat& image) {
-    if (image.empty()) {
-        throw std::runtime_error("Input image is empty");
+std::vector<std::vector<float>> YoloDetectorTrt::preprocess_batch(const std::vector<cv::Mat>& images, std::vector<LetterboxInfo>& infos) const {
+    std::vector<std::vector<float>> batches;
+    batches.reserve(images.size());
+    infos.resize(images.size());
+    for (size_t i = 0; i < images.size(); ++i) {
+        batches.push_back(preprocess(images[i], infos[i]));
     }
-    LetterboxInfo info;
-    auto chw = preprocess(image, info);
-    auto raw = runner_.infer(chw, 1);
-    auto detections = decode(raw, info, image.size());
+    return batches;
+}
 
-    for (auto& det : detections) {
-        det.pixel_box = clamp_box(det.x1, det.y1, det.x2, det.y2, image.cols, image.rows);
-        det.has_pixel_box = det.pixel_box.is_valid();
+std::vector<Detection> YoloDetectorTrt::detect(const cv::Mat& image) {
+    auto results = detect_batch({image});
+    if (results.empty()) {
+        return {};
     }
-    return detections;
+    return results.front();
+}
+
+std::vector<std::vector<Detection>> YoloDetectorTrt::detect_batch(
+    const std::vector<cv::Mat>& images,
+    YoloTimingInfo* timing) {
+    if (images.empty()) {
+        return {};
+    }
+    std::vector<std::vector<Detection>> batch_outputs;
+    batch_outputs.resize(images.size());
+
+    auto pre_start = std::chrono::high_resolution_clock::now();
+    std::vector<LetterboxInfo> infos;
+    auto batches = preprocess_batch(images, infos);
+    const size_t single_input = 3ull * input_width_ * input_height_;
+    std::vector<float> concatenated(single_input * images.size());
+    for (size_t i = 0; i < batches.size(); ++i) {
+        std::copy(batches[i].begin(), batches[i].end(), concatenated.begin() + i * single_input);
+    }
+    auto pre_end = std::chrono::high_resolution_clock::now();
+
+    auto infer_start = std::chrono::high_resolution_clock::now();
+    auto raw = runner_.infer(concatenated, static_cast<int>(images.size()));
+    auto infer_end = std::chrono::high_resolution_clock::now();
+
+    auto post_start = std::chrono::high_resolution_clock::now();
+    const int feature_channels = 4 + num_classes_;
+    const int stride = static_cast<int>(raw.size() / (feature_channels * images.size()));
+    for (size_t b = 0; b < images.size(); ++b) {
+        const float* base = raw.data() + b * feature_channels * stride;
+        auto detections = decode_single(base, stride, infos[b], images[b].size());
+        for (auto& det : detections) {
+            det.pixel_box = clamp_box(det.x1, det.y1, det.x2, det.y2, images[b].cols, images[b].rows);
+            det.has_pixel_box = det.pixel_box.is_valid();
+        }
+        batch_outputs[b] = std::move(detections);
+    }
+    auto post_end = std::chrono::high_resolution_clock::now();
+
+    if (timing) {
+        timing->preprocess_ms += std::chrono::duration<double, std::milli>(pre_end - pre_start).count();
+        timing->inference_ms += std::chrono::duration<double, std::milli>(infer_end - infer_start).count();
+        timing->postprocess_ms += std::chrono::duration<double, std::milli>(post_end - post_start).count();
+    }
+    return batch_outputs;
 }

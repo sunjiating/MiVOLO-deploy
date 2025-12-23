@@ -1,24 +1,24 @@
 {
-  "image": "/workspace/MCDNOHA_SP001.jpg",
+  "image": "/workspace/data/MCDNOHA_SP001.jpg",
   "detections": [
     {
       "class": "person",
       "confidence": 0.9274,
-      "bbox": [534, 15, 791, 560],
-      "age": 34.8188,
+      "bbox": [534, 16, 791, 560],
+      "age": 34.6699,
       "gender": {
         "label": "female",
-        "probability": 0.997210
+        "probability": 0.997226
       }
     },
     {
       "class": "face",
       "confidence": 0.7217,
       "bbox": [625, 47, 687, 122],
-      "age": 34.8188,
+      "age": 34.6699,
       "gender": {
         "label": "female",
-        "probability": 0.997210
+        "probability": 0.997226
       }
     }
   ]

@@ -146,7 +146,8 @@ python3 zz_custom/scripts/export_yolo_onnx.py \
     --weights /workspace/models/yolov8x_person_face.pt \
     --output /workspace/zz_custom/yolov8_person_face.onnx \
     --imgsz 640 \
-    --simplify
+    --simplify \
+    --dynamic
 ```
 
 ### 4. 生成 TensorRT Engine
@@ -160,8 +161,8 @@ LD_LIBRARY_PATH=/usr/local/tensorrt/TensorRT-10.12.0.36/lib:$LD_LIBRARY_PATH \
     --saveEngine=/workspace/zz_custom/mivolo_fp16.plan \
     --fp16 \
     --minShapes=concat_input:1x6x384x384 \
-    --optShapes=concat_input:1x6x384x384 \
-    --maxShapes=concat_input:4x6x384x384
+    --optShapes=concat_input:4x6x384x384 \
+    --maxShapes=concat_input:8x6x384x384
 ```
 
 YOLO：
@@ -171,7 +172,10 @@ LD_LIBRARY_PATH=/usr/local/tensorrt/TensorRT-10.12.0.36/lib:$LD_LIBRARY_PATH \
 /usr/local/tensorrt/TensorRT-10.12.0.36/bin/trtexec \
     --onnx=/workspace/zz_custom/yolov8_person_face.onnx \
     --saveEngine=/workspace/zz_custom/yolov8_person_face_fp16.plan \
-    --fp16
+    --fp16 \
+    --minShapes=images:1x3x640x640 \
+    --optShapes=images:4x3x640x640 \
+    --maxShapes=images:8x3x640x640
 ```
 
 ### 5. 编译 C++ 工程
@@ -191,10 +195,32 @@ LD_LIBRARY_PATH=/usr/local/tensorrt/TensorRT-10.12.0.36/lib:$LD_LIBRARY_PATH \
     --yolo-engine /workspace/zz_custom/yolov8_person_face_fp16.plan \
     --mivolo-engine /workspace/zz_custom/mivolo_fp16.plan \
     --input /workspace/MCDNOHA_SP001.jpg \
-    --json-dir /workspace/zz_custom/cascade_outputs
+    --json-dir /workspace/zz_custom/cascade_outputs \
+    --batch-size 4
 ```
 
+- `--batch-size` 控制每轮同时处理的图像数量（默认 1）。程序会按批次读取目录中的图片，依次输出每张图的检测结果并写入 JSON。
 - 控制台输出每个检测的 bbox/年龄/性别，并在 `json-dir` 保存结果（用于验证或下游系统）。
+
+#### 6.1 性能测试（Benchmark）
+
+```bash
+LD_LIBRARY_PATH=/usr/local/tensorrt/TensorRT-10.12.0.36/lib:$LD_LIBRARY_PATH \
+./zz_custom/cpp/build/mivolo_trt \
+    --yolo-engine /workspace/zz_custom/yolov8_person_face_fp16.plan \
+    --mivolo-engine /workspace/zz_custom/mivolo_fp16.plan \
+    --input /workspace/MCDNOHA_SP001.jpg \
+    --benchmark \
+    --iterations 200 \
+    --warmup 20 \
+    --batch-size 8
+```
+
+- `--benchmark`：在同一批数据上重复推理，统计平均/ P90 延迟、FPS、预处理/后处理时间以及 YOLO/MiVOLO 推理耗时。  
+- `--iterations` / `--warmup`：控制测量次数与预热次数；`--batch-size` 可模拟多帧吞吐，结果会换算为 ms/帧。
+
+普通推理：main.cpp 里先把真实图片 push 到 batch_images，只有在 batch_images.size() == batch_size 时才提交一次；文件读完后若仍有不足批长的图片，会直接以“实际数量”调用 process_batch。因此当设置 --batch-size=4 但只提供 2 张图片时，程序不会补复制，最后一次推理就是 batch=2。
+性能测试 (--benchmark)：std::vector<cv::Mat> batch_images(opts.batch_size, image); 这里刻意复制同一张图 batch_size 次，以便模拟满 batch 的稳定吞吐。也就是说 benchmark 模式下无论输入多少，都会复制到设定的 batch size。
 
 ### 7. 精度验证
 

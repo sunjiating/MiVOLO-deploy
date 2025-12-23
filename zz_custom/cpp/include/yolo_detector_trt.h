@@ -23,11 +23,20 @@ struct Detection {
     std::string gender_label;
 };
 
+struct YoloTimingInfo {
+    double preprocess_ms{0.0};
+    double inference_ms{0.0};
+    double postprocess_ms{0.0};
+};
+
 class YoloDetectorTrt {
 public:
     YoloDetectorTrt(const std::string& engine_path, float conf_thresh, float iou_thresh, const std::vector<std::string>& class_names);
 
     std::vector<Detection> detect(const cv::Mat& image);
+    std::vector<std::vector<Detection>> detect_batch(
+        const std::vector<cv::Mat>& images,
+        YoloTimingInfo* timing = nullptr);
 
 private:
     struct LetterboxInfo {
@@ -41,7 +50,8 @@ private:
     };
 
     std::vector<float> preprocess(const cv::Mat& image, LetterboxInfo& info) const;
-    std::vector<Detection> decode(const std::vector<float>& output, const LetterboxInfo& info, const cv::Size& original) const;
+    std::vector<std::vector<float>> preprocess_batch(const std::vector<cv::Mat>& images, std::vector<LetterboxInfo>& infos) const;
+    std::vector<Detection> decode_single(const float* base, int stride, const LetterboxInfo& info, const cv::Size& original) const;
     std::vector<Detection> apply_nms(const std::vector<Detection>& dets) const;
     float box_iou(const Detection& a, const Detection& b) const;
 

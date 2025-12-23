@@ -22,6 +22,8 @@ struct BenchmarkOptions {
     int batch_size{1};
     int warmup_iters{10};
     int measure_iters{50};
+    bool with_persons{true};
+    bool disable_faces{false};
 };
 
 BenchmarkOptions parse_args(int argc, char** argv) {
@@ -44,10 +46,18 @@ BenchmarkOptions parse_args(int argc, char** argv) {
             opts.warmup_iters = std::stoi(argv[++i]);
         } else if (arg == "--iters" && i + 1 < argc) {
             opts.measure_iters = std::stoi(argv[++i]);
+        } else if (arg == "--with-persons") {
+            opts.with_persons = true;
+        } else if (arg == "--without-persons") {
+            opts.with_persons = false;
+        } else if (arg == "--disable-faces") {
+            opts.disable_faces = true;
+        } else if (arg == "--enable-faces") {
+            opts.disable_faces = false;
         } else if (arg == "--help") {
             std::cout << "Usage: mivolo_benchmark --engine ENGINE.plan --image IMAGE.jpg "
                       << "--face x1 y1 x2 y2 --body x1 y1 x2 y2 "
-                      << "[--batch N] [--warmup W] [--iters M]\n";
+                      << "[--batch N] [--warmup W] [--iters M] [--without-persons] [--disable-faces]\n";
             std::exit(0);
         } else {
             throw std::runtime_error("Unknown argument: " + arg);
@@ -79,6 +89,21 @@ int main(int argc, char** argv) {
         BenchmarkOptions opts = parse_args(argc, argv);
         TrtRunner runner(opts.engine_path);
         ImageProcessorConfig cfg;
+        cfg.input_height = runner.input_height();
+        cfg.input_width = runner.input_width();
+        BranchUsage usage;
+        if (runner.channel_count() != 3 && runner.channel_count() != 6) {
+            throw std::runtime_error("Unsupported input channel count: " + std::to_string(runner.channel_count()));
+        }
+        usage.with_persons_model = runner.channel_count() > 3;
+        usage.use_person_crops = usage.with_persons_model && opts.with_persons;
+        usage.use_face_crops = !opts.disable_faces || !usage.with_persons_model;
+        if (!usage.with_persons_model && opts.disable_faces) {
+            throw std::runtime_error("disable-faces is not supported for face-only models.");
+        }
+        if (opts.disable_faces && !usage.use_person_crops) {
+            throw std::runtime_error("Cannot disable faces when person crops are also disabled.");
+        }
         PostprocessConfig post_cfg;
 
         cv::Mat base_image = cv::imread(opts.image_path);
@@ -93,11 +118,12 @@ int main(int argc, char** argv) {
         latencies.reserve(opts.measure_iters);
 
         auto run_iteration = [&](bool record) {
-            std::vector<cv::Mat> batch_images(opts.batch_size, base_image);
             auto t0 = Clock::now();
             std::vector<float> batched_input;
-            for (const auto& image : batch_images) {
-                auto tensor = preprocess_pair(image, opts.face_box, opts.body_box, cfg);
+            batched_input.reserve(
+                static_cast<size_t>(opts.batch_size) * runner.channel_count() * cfg.input_height * cfg.input_width);
+            for (int b = 0; b < opts.batch_size; ++b) {
+                auto tensor = preprocess_sample_from_image(base_image, opts.face_box, opts.body_box, cfg, usage);
                 batched_input.insert(batched_input.end(), tensor.begin(), tensor.end());
             }
             auto t1 = Clock::now();

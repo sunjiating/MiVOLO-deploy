@@ -18,3 +18,9 @@ struct SampleEntry {
     BoundingBox face_box;
     BoundingBox body_box;
 };
+
+struct BranchUsage {
+    bool with_persons_model{true};
+    bool use_face_crops{true};
+    bool use_person_crops{true};
+};

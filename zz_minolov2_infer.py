@@ -8,6 +8,7 @@ model_path = "/workspace/models/models--iitolstykh--mivolo_v2/snapshots/00f6ed75
 config = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
 mivolo_model = AutoModelForImageClassification.from_pretrained(model_path, trust_remote_code=True, torch_dtype=torch.float16)
 image_processor = AutoImageProcessor.from_pretrained(model_path, trust_remote_code=True)
+mivolo_model.to(device='cuda')
 
 # load test image
 image = cv2.imread('/workspace/MCDNOHA_SP001.jpg')

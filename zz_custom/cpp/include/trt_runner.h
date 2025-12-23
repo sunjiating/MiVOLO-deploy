@@ -21,6 +21,7 @@ public:
     int channel_count() const { return channel_count_; }
     int input_height() const { return height_; }
     int input_width() const { return width_; }
+    int output_features() const { return output_features_; }
 
 private:
     void allocate_workspace(size_t input_bytes, size_t output_bytes);
@@ -43,6 +44,7 @@ private:
     int channel_count_{0};
     int height_{0};
     int width_{0};
+    int output_features_{0};
     const std::string input_name_{"concat_input"};
     const std::string output_name_{"logits"};
 };

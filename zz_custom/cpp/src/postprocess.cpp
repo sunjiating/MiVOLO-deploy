@@ -14,20 +14,31 @@ std::array<float, 2> softmax2(float a, float b) {
 }  // namespace
 
 PredictionResult postprocess_logits(const std::vector<float>& logits, const PostprocessConfig& cfg) {
-    if (logits.size() < 3) {
-        throw std::runtime_error("Logits vector must contain at least 3 values");
+    if (logits.empty()) {
+        throw std::runtime_error("Logits vector must contain at least 1 value");
     }
-    auto probs = softmax2(logits[0], logits[1]);
-    int gender_index = probs[1] > probs[0] ? 1 : 0;
-    float gender_prob = probs[gender_index];
 
-    float age_norm = logits[2];
-    float age = age_norm * (cfg.max_age - cfg.min_age) + cfg.avg_age;
-
+    bool has_gender = !cfg.only_age && logits.size() >= 2;
     PredictionResult result;
-    result.age = age;
-    result.gender_probability = gender_prob;
-    result.gender_index = gender_index;
-    result.gender_label = cfg.gender_labels[gender_index];
+    result.has_gender = has_gender;
+
+    if (has_gender) {
+        auto probs = softmax2(logits[0], logits[1]);
+        int gender_index = probs[1] > probs[0] ? 1 : 0;
+        result.gender_index = gender_index;
+        result.gender_probability = probs[gender_index];
+        result.gender_label = cfg.gender_labels[gender_index];
+    } else {
+        result.gender_index = -1;
+        result.gender_probability = 0.0f;
+        result.gender_label.clear();
+    }
+
+    size_t age_index = has_gender ? 2 : logits.size() - 1;
+    if (age_index >= logits.size()) {
+        throw std::runtime_error("Age index exceeds logits length");
+    }
+    float age_norm = logits[age_index];
+    result.age = age_norm * (cfg.max_age - cfg.min_age) + cfg.avg_age;
     return result;
 }

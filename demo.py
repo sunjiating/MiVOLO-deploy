@@ -42,12 +42,12 @@ def get_local_video_info(vid_uri):
 
 def get_parser():
     parser = argparse.ArgumentParser(description="PyTorch MiVOLO Inference")
-    parser.add_argument("--input", type=str, default=None, required=True, help="image file or folder with images")
-    parser.add_argument("--output", type=str, default=None, required=True, help="folder for output results")
-    parser.add_argument("--detector-weights", type=str, default=None, required=True, help="Detector weights (YOLOv8).")
-    parser.add_argument("--checkpoint", default="", type=str, required=True, help="path to mivolo checkpoint")
+    parser.add_argument("--input", type=str, default="/workspace/jennifer_lawrence.jpg", help="image file or folder with images")
+    parser.add_argument("--output", type=str, default="out", help="folder for output results")
+    parser.add_argument("--detector-weights", type=str, default="/workspace/models/yolov8x_person_face.pt", help="Detector weights (YOLOv8).")
+    parser.add_argument("--checkpoint", default="/workspace/models/model_only_age_imdb_4.29.pth.tar", type=str, help="path to mivolo checkpoint")
 
-    parser.add_argument(
+    parser.add_argument( # True
         "--with-persons", action="store_true", default=False, help="If set model will run with persons, if available"
     )
     parser.add_argument(

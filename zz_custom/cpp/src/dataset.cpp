@@ -19,12 +19,25 @@ std::vector<SampleEntry> load_sample_list(const std::string& list_path) {
         }
         std::istringstream iss(line);
         SampleEntry entry;
-        if (!(iss >> entry.image_path >> entry.face_box.x1 >> entry.face_box.y1 >> entry.face_box.x2 >> entry.face_box.y2 >>
-              entry.body_box.x1 >> entry.body_box.y1 >> entry.body_box.x2 >> entry.body_box.y2)) {
+        if (!(iss >> entry.image_path)) {
             throw std::runtime_error("Invalid format at line " + std::to_string(line_no) + " in " + list_path);
         }
-        if (!entry.face_box.is_valid() || !entry.body_box.is_valid()) {
-            throw std::runtime_error("Invalid bounding box at line " + std::to_string(line_no));
+
+        std::vector<int> coords;
+        int value;
+        while (iss >> value) {
+            coords.push_back(value);
+        }
+
+        if (coords.size() != 4 && coords.size() != 8) {
+            throw std::runtime_error("Expected 4 (face) or 8 (face+body) integers at line " + std::to_string(line_no));
+        }
+
+        entry.face_box = {coords[0], coords[1], coords[2], coords[3]};
+        if (coords.size() == 8) {
+            entry.body_box = {coords[4], coords[5], coords[6], coords[7]};
+        } else {
+            entry.body_box = {};
         }
         entries.push_back(entry);
     }

@@ -137,12 +137,24 @@ cmake --build zz_custom/cpp/build -j
 ```bash
 LD_LIBRARY_PATH=/usr/local/tensorrt/TensorRT-10.12.0.36/lib:$LD_LIBRARY_PATH \
 ./zz_custom/cpp/build/mivolo_trt \
-    --engine /workspace/zz_custom/mivolo_fp16.plan \
+    --engine /workspace/zz_custom/model_utk_age_gender_4.23_97.69.plan \
     --image /workspace/MCDNOHA_SP001.jpg \
     --face 625 46 686 121 \
     --body 534 16 790 559 \
     --output /workspace/zz_custom/cpp_prediction.json
 ```
+模型设置
+mivolo_v2 --min-age 0 --max-age 122 --avg-age 61.0(可--without-persons)
+model_utk_age_gender_4.23_97.69 --min-age 21 --max-age 60 --avg-age 40.5
+model_imdb_cross_person_4.22_99.46 --min-age 1 --max-age 95 --avg-age 48.0(可--without-persons)
+model_only_age_imdb_4.29  --min-age 1 --max-age 95 --avg-age 48.0 --only-age
+- 常用开关  
+  - `--with-persons / --without-persons`：控制是否使用人体分支；当 engine 只有 3 通道（face-only/v1），该参数会被忽略。  
+  - `--disable-faces`：仅使用人体特征；与 `--without-persons` 互斥，当 engine 只有 3 通道时会报错。  
+  - `--min-age / --max-age / --avg-age`：自定义年龄反归一化参数，v2 默认即 0/122/61，v1 为21/60/40.5。  
+  - `--only-age`：强制只输出年龄；通常用于只有 age regression 的 v1/v2 变体。  
+  - `--gender-labels male female`：自定义性别标签文案。  
+- 程序会自动从 TensorRT engine 中读取输入通道数和图像尺寸，因此 v1(face-only, 3ch/224) 与 v2(face+person, 6ch/384) 无需额外配置。若样本缺少人脸/人体框，可直接传入任意值或在列表中留空（见下节），C++ 端会自动用归一化后的零填充对应分支。
 
 多 Batch（文本列表）示例：
 
@@ -161,9 +173,10 @@ LD_LIBRARY_PATH=/usr/local/tensorrt/TensorRT-10.12.0.36/lib:$LD_LIBRARY_PATH \
 # image_path             face_box(x1 y1 x2 y2)   body_box(x1 y1 x2 y2)
 /workspace/MCDNOHA_SP001.jpg  625 46 686 121   534 16 790 559
 /workspace/images/sample2.jpg 210 35 280 120   150 20 320 480
+/workspace/images/v1_face_only.jpg 180 50 250 150   # face-only 行只需 4 个数字
 ```
 
-如果列表总量不是 8 的倍数，最后一批会以真实样本数量（无复制）完成推理。
+如果列表总量不是 8 的倍数，最后一批会以真实样本数量（无复制）完成推理。若模型/参数未启用人体分支，也可以只保留人脸四个坐标，C++ 端会自动把缺失分支置零。
 
 ### 7. Benchmark
 
@@ -174,7 +187,8 @@ LD_LIBRARY_PATH=/usr/local/tensorrt/TensorRT-10.12.0.36/lib:$LD_LIBRARY_PATH \
     --image /workspace/MCDNOHA_SP001.jpg \
     --face 625 46 686 121 \
     --body 534 16 790 559 \
-    --batch 8 --warmup 10 --iters 100
+    --batch 8 --warmup 10 --iters 100 \
+    --without-persons --disable-faces    # 例如测试仅人体输入
 ```
 
 Benchmark 模式会将同一张图复制成 `batch` 份，确保每轮都以满批尺寸运行，用于评估稳定吞吐；输出包含 P90 延迟、FPS、平均前处理/模型/后处理耗时。

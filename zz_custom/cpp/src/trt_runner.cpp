@@ -118,6 +118,23 @@ TrtRunner::TrtRunner(const std::string& engine_path) {
     height_ = input_dims_.d[2];
     width_ = input_dims_.d[3];
 
+    nvinfer1::Dims sample_dims = input_dims_;
+    if (sample_dims.d[0] < 0) {
+        sample_dims.d[0] = 1;
+    }
+    if (!context_->setInputShape(input_name_.c_str(), sample_dims)) {
+        throw std::runtime_error("Failed to set initial input shape");
+    }
+    auto resolved_output = context_->getTensorShape(output_name_.c_str());
+    size_t total_output = volume(resolved_output);
+    if (sample_dims.d[0] <= 0) {
+        throw std::runtime_error("Invalid batch dimension in TensorRT engine");
+    }
+    output_features_ = static_cast<int>(total_output / sample_dims.d[0]);
+    if (output_features_ == 0) {
+        output_features_ = 1;
+    }
+
     check_cuda(cudaStreamCreate(&stream_), "Failed to create CUDA stream");
 }
 

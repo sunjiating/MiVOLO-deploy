@@ -1,3 +1,381 @@
+## 使用手册
+
+### 1. 准备环境
+
+- Python 3.10、PyTorch 2.5+、Transformers、OpenCV（Python/C++）、TensorRT 10.12、CUDA 12。  
+- C++ 依赖：`cmake >= 3.18`、`g++ 11`、`pkg-config`。
+
+### 2. 数据列表格式
+
+`mivolo_trt` 支持从文本列表批量读取样本（空行、`#` 注释自动忽略），每行格式：
+
+```
+/path/to/img.jpg face_x1 face_y1 face_x2 face_y2 body_x1 body_y1 body_x2 body_y2
+```
+
+推理时若最后一批不足 `--batch`，不会复制补齐，而是按剩余真实数量执行。
+
+### 3. 导出 ONNX
+
+除了minolov2模型用zz_custom/scripts/export_to_onnx.py脚本
+其余模型全用zz_custom/scripts/export_mivolo_onnx.py脚本
+
+```bash
+python3 zz_custom/scripts/export_to_onnx.py \
+    --model-path /workspace/models/models--iitolstykh--mivolo_v2/snapshots/00f6ed75cf0ad92d65248426477b14e205bcb4d1 \
+    --precision fp32 \
+    --output /workspace/zz_custom/mivolo_fp32.onnx
+```
+
+可选 `--precision fp16`、`--static-batch` 等参数。
+
+### 4. 生成 TensorRT Engine
+
+```bash
+LD_LIBRARY_PATH=/usr/local/tensorrt/TensorRT-10.12.0.36/lib:$LD_LIBRARY_PATH \
+/usr/local/tensorrt/TensorRT-10.12.0.36/bin/trtexec \
+    --onnx=/workspace/zz_custom/model_imdb_age_gender_4.22.onnx \
+    --saveEngine=/workspace/zz_custom/model_imdb_age_gender_4.22.plan \
+    --fp16 \
+    --minShapes=concat_input:1x3x224x224 \
+    --optShapes=concat_input:4x3x224x224 \
+    --maxShapes=concat_input:8x3x224x224
+```
+
+### 5. 编译 C++ 程序
+
+```bash
+cmake -S zz_custom/cpp -B zz_custom/cpp/build
+cmake --build zz_custom/cpp/build -j
+```
+
+产出 `mivolo_trt`（推理）与 `mivolo_benchmark`（性能测试）。
+
+### 6. 运行 C++ 推理
+
+单样本（可选 `--batch N`，不足 N 时仍只会推理实际数量）：
+
+```bash
+LD_LIBRARY_PATH=/usr/local/tensorrt/TensorRT-10.12.0.36/lib:$LD_LIBRARY_PATH \
+./zz_custom/cpp/build/mivolo_trt \
+    --engine /workspace/zz_custom/mivolo_v2.plan \
+    --image /workspace/MCDNOHA_SP001.jpg \
+    --face 625 46 686 121 \
+    --body 534 16 790 559 \
+    --output /workspace/zz_custom/cpp_prediction.json
+```
+mivolo_v2模型也可仅输入--face, --without-persons但年龄可能会偏差
+
+```bash
+LD_LIBRARY_PATH=/usr/local/tensorrt/TensorRT-10.12.0.36/lib:$LD_LIBRARY_PATH \
+./zz_custom/cpp/build/mivolo_trt \
+    --engine /workspace/zz_custom/model_imdb_age_gender_4.22.plan \
+    --image /workspace/MCDNOHA_SP001.jpg \
+    --face 625 46 686 121 \
+    --min-age 1 --max-age 95 --avg-age 48.0 \
+    --output /workspace/zz_custom/cpp_prediction.json
+```
+model_imdb_age_gender_4.22模型仅输入--face
+
+模型设置
+mivolo_v2 --min-age 0 --max-age 122 --avg-age 61.0(默认值。可--without-persons)
+model_utk_age_gender_4.23_97.69 --min-age 21 --max-age 60 --avg-age 40.5
+model_imdb_cross_person_4.22_99.46 --min-age 1 --max-age 95 --avg-age 48.0(可--without-persons)
+model_only_age_imdb_4.29  --min-age 1 --max-age 95 --avg-age 48.0 --only-age
+model_imdb_age_gender_4.22 --min-age 1 --max-age 95 --avg-age 48.0
+- 常用开关  
+  - `--with-persons / --without-persons`：控制是否使用人体分支；当 engine 只有 3 通道（face-only/v1），该参数会被忽略。  
+  - `--disable-faces`：仅使用人体特征；与 `--without-persons` 互斥，当 engine 只有 3 通道时会报错。  
+  - `--min-age / --max-age / --avg-age`：自定义年龄反归一化参数，v2 默认即 0/122/61，v1 为21/60/40.5。  
+  - `--only-age`：强制只输出年龄；通常用于只有 age regression 的 v1/v2 变体。  
+  - `--gender-labels male female`：自定义性别标签文案。  
+- 程序会自动从 TensorRT engine 中读取输入通道数和图像尺寸，因此 v1(face-only, 3ch/224) 与 v2(face+person, 6ch/384) 无需额外配置。若样本缺少人脸/人体框，可直接传入任意值或在列表中留空（见下节），C++ 端会自动用归一化后的零填充对应分支。
+
+多 Batch（文本列表）示例：
+
+```bash
+LD_LIBRARY_PATH=/usr/local/tensorrt/TensorRT-10.12.0.36/lib:$LD_LIBRARY_PATH \
+./zz_custom/cpp/build/mivolo_trt \
+    --engine /workspace/zz_custom/mivolo_fp16.plan \
+    --list /workspace/samples.txt \
+    --batch 8 \
+    --output /workspace/zz_custom/batch_results.json
+```
+
+`samples.txt` 示例：
+
+```
+# image_path             face_box(x1 y1 x2 y2)   body_box(x1 y1 x2 y2)
+/workspace/MCDNOHA_SP001.jpg  625 46 686 121   534 16 790 559
+/workspace/images/sample2.jpg 210 35 280 120   150 20 320 480
+/workspace/images/v1_face_only.jpg 180 50 250 150   # face-only 行只需 4 个数字
+```
+
+如果列表总量不是 8 的倍数，最后一批会以真实样本数量（无复制）完成推理。若模型/参数未启用人体分支，也可以只保留人脸四个坐标，C++ 端会自动把缺失分支置零。
+
+### 7. Benchmark
+
+```bash
+LD_LIBRARY_PATH=/usr/local/tensorrt/TensorRT-10.12.0.36/lib:$LD_LIBRARY_PATH \
+./zz_custom/cpp/build/mivolo_benchmark \
+    --engine /workspace/zz_custom/mivolo_v2.plan \
+    --image /workspace/MCDNOHA_SP001.jpg \
+    --face 625 46 686 121 \
+    --body 534 16 790 559 \
+    --batch 4 --warmup 10 --iters 100 \
+    --without-persons --disable-faces    # 例如测试仅人体输入
+```
+
+Benchmark 模式会将同一张图复制成 `batch` 份，确保每轮都以满批尺寸运行，用于评估稳定吞吐；输出包含 P90 延迟、FPS、平均前处理/模型/后处理耗时。
+
+### 8. 精度验证
+
+- ONNX vs PyTorch：`python3 zz_custom/scripts/compare_pytorch_onnx.py`  
+- C++ vs PyTorch：`python3 zz_custom/scripts/validate_cpp_vs_pytorch.py`
+
+### 9. 其他工具
+
+- `patch_scatternd.py`：`python3 zz_custom/scripts/patch_scatternd.py --onnx /workspace/zz_custom/mivolo_fp32.onnx`
+
+### 10. C++ API 接口使用
+
+C++ 推理库提供了完整的 API 接口，可直接集成到其他项目中。
+
+#### 10.1 核心类与接口
+
+**TrtRunner** - TensorRT 推理引擎封装
+
+```cpp
+#include "trt_runner.h"
+
+// 初始化推理引擎
+TrtRunner runner("/path/to/engine.plan");
+
+// 获取模型输入输出信息
+int channels = runner.channel_count();      // 输入通道数（3 或 6）
+int height = runner.input_height();         // 输入高度（如 224 或 384）
+int width = runner.input_width();          // 输入宽度（如 224 或 384）
+int output_features = runner.output_features(); // 输出特征数（1 或 3）
+
+// 执行推理（输入为 flatten 的 float 向量，shape: [batch, C, H, W]）
+std::vector<float> input = /* ... */;
+int batch_size = 1;
+std::vector<float> logits = runner.infer(input, batch_size);
+```
+
+**预处理 API** (`preprocess.h`)
+
+```cpp
+#include "preprocess.h"
+
+// 配置预处理参数
+ImageProcessorConfig proc_cfg;
+proc_cfg.input_height = 384;
+proc_cfg.input_width = 384;
+proc_cfg.mean = {0.485f, 0.456f, 0.406f};
+proc_cfg.std = {0.229f, 0.224f, 0.225f};
+
+// 方式1：从样本条目预处理（推荐）
+SampleEntry entry;
+entry.image_path = "/path/to/image.jpg";
+entry.face_box = {625, 46, 686, 121};
+entry.body_box = {534, 16, 790, 559};
+
+BranchUsage usage;
+usage.with_persons_model = true;  // 根据 engine 通道数判断
+usage.use_face_crops = true;
+usage.use_person_crops = true;
+
+std::vector<float> tensor = preprocess_sample(entry, proc_cfg, usage);
+
+// 方式2：直接从图像和边界框预处理
+cv::Mat image = cv::imread("/path/to/image.jpg");
+BoundingBox face_box = {625, 46, 686, 121};
+BoundingBox body_box = {534, 16, 790, 559};
+std::vector<float> tensor = preprocess_sample_from_image(
+    image, face_box, body_box, proc_cfg, usage);
+
+// 方式3：处理单个裁剪区域
+std::vector<float> face_tensor = preprocess_crop(image, face_box, proc_cfg);
+std::vector<float> body_tensor = preprocess_crop(image, body_box, proc_cfg);
+
+// 方式4：堆叠人脸和人体特征（用于 6 通道模型）
+std::vector<float> stacked = stack_face_body(face_tensor, body_tensor);
+```
+
+**后处理 API** (`postprocess.h`)
+
+```cpp
+#include "postprocess.h"
+
+// 配置后处理参数
+PostprocessConfig post_cfg;
+post_cfg.min_age = 0.0f;
+post_cfg.max_age = 122.0f;
+post_cfg.avg_age = 61.0f;
+post_cfg.only_age = false;
+post_cfg.gender_labels = {"male", "female"};
+
+// 将模型输出的 logits 转换为预测结果
+std::vector<float> logits = runner.infer(input, batch_size);
+PredictionResult result = postprocess_logits(logits, post_cfg);
+
+// 访问结果
+float age = result.age;                    // 预测年龄
+std::string gender = result.gender_label;  // 性别标签（"male" 或 "female"）
+float gender_prob = result.gender_probability; // 性别概率 [0, 1]
+bool has_gender = result.has_gender;       // 是否包含性别信息
+```
+
+**数据集加载 API** (`dataset.h`)
+
+```cpp
+#include "dataset.h"
+
+// 从文本文件加载样本列表
+std::vector<SampleEntry> entries = load_sample_list("/path/to/samples.txt");
+```
+
+#### 10.2 完整使用示例
+
+```cpp
+#include "trt_runner.h"
+#include "preprocess.h"
+#include "postprocess.h"
+#include "dataset.h"
+#include <opencv2/imgcodecs.hpp>
+
+int main() {
+    // 1. 初始化推理引擎
+    TrtRunner runner("/workspace/zz_custom/mivolo_v2.plan");
+    
+    // 2. 配置预处理参数（从 engine 获取输入尺寸）
+    ImageProcessorConfig proc_cfg;
+    proc_cfg.input_height = runner.input_height();
+    proc_cfg.input_width = runner.input_width();
+    
+    // 3. 配置分支使用（根据 engine 通道数判断）
+    BranchUsage usage;
+    usage.with_persons_model = (runner.channel_count() == 6);
+    usage.use_face_crops = true;
+    usage.use_person_crops = usage.with_persons_model;
+    
+    // 4. 加载图像和边界框
+    cv::Mat image = cv::imread("/workspace/MCDNOHA_SP001.jpg");
+    BoundingBox face_box = {625, 46, 686, 121};
+    BoundingBox body_box = {534, 16, 790, 559};
+    
+    // 5. 预处理
+    std::vector<float> input = preprocess_sample_from_image(
+        image, face_box, body_box, proc_cfg, usage);
+    
+    // 6. 推理
+    std::vector<float> logits = runner.infer(input, 1);
+    
+    // 7. 后处理
+    PostprocessConfig post_cfg;
+    post_cfg.min_age = 0.0f;
+    post_cfg.max_age = 122.0f;
+    post_cfg.avg_age = 61.0f;
+    
+    PredictionResult result = postprocess_logits(logits, post_cfg);
+    
+    // 8. 输出结果
+    std::cout << "Age: " << result.age << std::endl;
+    if (result.has_gender) {
+        std::cout << "Gender: " << result.gender_label 
+                  << " (" << result.gender_probability * 100 << "%)" << std::endl;
+    }
+    
+    return 0;
+}
+```
+
+#### 10.3 批量推理示例
+
+```cpp
+// 加载样本列表
+std::vector<SampleEntry> entries = load_sample_list("samples.txt");
+
+// 批量处理
+int batch_size = 4;
+for (size_t i = 0; i < entries.size(); i += batch_size) {
+    size_t current_batch = std::min(static_cast<size_t>(batch_size), 
+                                    entries.size() - i);
+    
+    // 构建批量输入
+    std::vector<float> batched_input;
+    for (size_t j = 0; j < current_batch; ++j) {
+        auto tensor = preprocess_sample(entries[i + j], proc_cfg, usage);
+        batched_input.insert(batched_input.end(), tensor.begin(), tensor.end());
+    }
+    
+    // 批量推理
+    std::vector<float> logits = runner.infer(batched_input, current_batch);
+    
+    // 解析每个样本的结果
+    size_t stride = logits.size() / current_batch;
+    for (size_t j = 0; j < current_batch; ++j) {
+        std::vector<float> sample_logits(
+            logits.begin() + j * stride, 
+            logits.begin() + (j + 1) * stride);
+        PredictionResult result = postprocess_logits(sample_logits, post_cfg);
+        // 处理结果...
+    }
+}
+```
+
+#### 10.4 类型定义
+
+```cpp
+// 边界框
+struct BoundingBox {
+    int x1, y1, x2, y2;
+    bool is_valid() const;  // 检查边界框是否有效
+};
+
+// 样本条目
+struct SampleEntry {
+    std::string image_path;
+    BoundingBox face_box;
+    BoundingBox body_box;
+};
+
+// 分支使用配置
+struct BranchUsage {
+    bool with_persons_model;  // 模型是否支持人体（根据通道数判断）
+    bool use_face_crops;      // 是否使用人脸裁剪
+    bool use_person_crops;    // 是否使用人体裁剪
+};
+
+// 预测结果
+struct PredictionResult {
+    float age;                // 预测年龄
+    float gender_probability; // 性别概率 [0, 1]
+    int gender_index;         // 性别索引（0=male, 1=female, -1=无性别）
+    bool has_gender;          // 是否包含性别信息
+    std::string gender_label; // 性别标签字符串
+};
+```
+
+#### 10.5 编译与链接
+
+在 CMakeLists.txt 中添加：
+
+```cmake
+# 包含头文件目录
+include_directories(${CMAKE_SOURCE_DIR}/include)
+
+# 链接库
+target_link_libraries(your_target
+    ${TensorRT_LIBRARIES}
+    ${CUDA_LIBRARIES}
+    opencv_core
+    opencv_imgproc
+    opencv_imgcodecs
+)
+```
+
 ## 实现思路
 
 1. **分析原始 PyTorch 推理脚本与模型结构**  
@@ -79,125 +457,3 @@
   - `cpp_prediction.json`：示例运行结果；  
   - `readme.md`：即本文档。  
 - 通过脚本化方式一次性复现整条链路，可直接用于批量部署或集成 CI。
-
-## 使用手册
-
-### 1. 准备环境
-
-- Python 3.10、PyTorch 2.5+、Transformers、OpenCV（Python/C++）、TensorRT 10.12、CUDA 12。  
-- C++ 依赖：`cmake >= 3.18`、`g++ 11`、`pkg-config`。
-
-### 2. 数据列表格式
-
-`mivolo_trt` 支持从文本列表批量读取样本（空行、`#` 注释自动忽略），每行格式：
-
-```
-/path/to/img.jpg face_x1 face_y1 face_x2 face_y2 body_x1 body_y1 body_x2 body_y2
-```
-
-推理时若最后一批不足 `--batch`，不会复制补齐，而是按剩余真实数量执行。
-
-### 3. 导出 ONNX
-
-```bash
-python3 zz_custom/scripts/export_to_onnx.py \
-    --model-path /workspace/models/models--iitolstykh--mivolo_v2/snapshots/00f6ed75cf0ad92d65248426477b14e205bcb4d1 \
-    --precision fp32 \
-    --output /workspace/zz_custom/mivolo_fp32.onnx
-```
-
-可选 `--precision fp16`、`--static-batch` 等参数。
-
-### 4. 生成 TensorRT Engine
-
-```bash
-LD_LIBRARY_PATH=/usr/local/tensorrt/TensorRT-10.12.0.36/lib:$LD_LIBRARY_PATH \
-/usr/local/tensorrt/TensorRT-10.12.0.36/bin/trtexec \
-    --onnx=/workspace/zz_custom/mivolo_fp32.onnx \
-    --saveEngine=/workspace/zz_custom/mivolo_fp16.plan \
-    --fp16 \
-    --minShapes=concat_input:1x6x384x384 \
-    --optShapes=concat_input:4x6x384x384 \
-    --maxShapes=concat_input:8x6x384x384
-```
-
-### 5. 编译 C++ 程序
-
-```bash
-cmake -S zz_custom/cpp -B zz_custom/cpp/build
-cmake --build zz_custom/cpp/build -j
-```
-
-产出 `mivolo_trt`（推理）与 `mivolo_benchmark`（性能测试）。
-
-### 6. 运行 C++ 推理
-
-单样本（可选 `--batch N`，不足 N 时仍只会推理实际数量）：
-
-```bash
-LD_LIBRARY_PATH=/usr/local/tensorrt/TensorRT-10.12.0.36/lib:$LD_LIBRARY_PATH \
-./zz_custom/cpp/build/mivolo_trt \
-    --engine /workspace/zz_custom/model_utk_age_gender_4.23_97.69.plan \
-    --image /workspace/MCDNOHA_SP001.jpg \
-    --face 625 46 686 121 \
-    --body 534 16 790 559 \
-    --output /workspace/zz_custom/cpp_prediction.json
-```
-模型设置
-mivolo_v2 --min-age 0 --max-age 122 --avg-age 61.0(可--without-persons)
-model_utk_age_gender_4.23_97.69 --min-age 21 --max-age 60 --avg-age 40.5
-model_imdb_cross_person_4.22_99.46 --min-age 1 --max-age 95 --avg-age 48.0(可--without-persons)
-model_only_age_imdb_4.29  --min-age 1 --max-age 95 --avg-age 48.0 --only-age
-- 常用开关  
-  - `--with-persons / --without-persons`：控制是否使用人体分支；当 engine 只有 3 通道（face-only/v1），该参数会被忽略。  
-  - `--disable-faces`：仅使用人体特征；与 `--without-persons` 互斥，当 engine 只有 3 通道时会报错。  
-  - `--min-age / --max-age / --avg-age`：自定义年龄反归一化参数，v2 默认即 0/122/61，v1 为21/60/40.5。  
-  - `--only-age`：强制只输出年龄；通常用于只有 age regression 的 v1/v2 变体。  
-  - `--gender-labels male female`：自定义性别标签文案。  
-- 程序会自动从 TensorRT engine 中读取输入通道数和图像尺寸，因此 v1(face-only, 3ch/224) 与 v2(face+person, 6ch/384) 无需额外配置。若样本缺少人脸/人体框，可直接传入任意值或在列表中留空（见下节），C++ 端会自动用归一化后的零填充对应分支。
-
-多 Batch（文本列表）示例：
-
-```bash
-LD_LIBRARY_PATH=/usr/local/tensorrt/TensorRT-10.12.0.36/lib:$LD_LIBRARY_PATH \
-./zz_custom/cpp/build/mivolo_trt \
-    --engine /workspace/zz_custom/mivolo_fp16.plan \
-    --list /workspace/samples.txt \
-    --batch 8 \
-    --output /workspace/zz_custom/batch_results.json
-```
-
-`samples.txt` 示例：
-
-```
-# image_path             face_box(x1 y1 x2 y2)   body_box(x1 y1 x2 y2)
-/workspace/MCDNOHA_SP001.jpg  625 46 686 121   534 16 790 559
-/workspace/images/sample2.jpg 210 35 280 120   150 20 320 480
-/workspace/images/v1_face_only.jpg 180 50 250 150   # face-only 行只需 4 个数字
-```
-
-如果列表总量不是 8 的倍数，最后一批会以真实样本数量（无复制）完成推理。若模型/参数未启用人体分支，也可以只保留人脸四个坐标，C++ 端会自动把缺失分支置零。
-
-### 7. Benchmark
-
-```bash
-LD_LIBRARY_PATH=/usr/local/tensorrt/TensorRT-10.12.0.36/lib:$LD_LIBRARY_PATH \
-./zz_custom/cpp/build/mivolo_benchmark \
-    --engine /workspace/zz_custom/mivolo_fp16.plan \
-    --image /workspace/MCDNOHA_SP001.jpg \
-    --face 625 46 686 121 \
-    --body 534 16 790 559 \
-    --batch 8 --warmup 10 --iters 100 \
-    --without-persons --disable-faces    # 例如测试仅人体输入
-```
-
-Benchmark 模式会将同一张图复制成 `batch` 份，确保每轮都以满批尺寸运行，用于评估稳定吞吐；输出包含 P90 延迟、FPS、平均前处理/模型/后处理耗时。
-
-### 8. 精度验证
-
-- ONNX vs PyTorch：`python3 zz_custom/scripts/compare_pytorch_onnx.py`  
-- C++ vs PyTorch：`python3 zz_custom/scripts/validate_cpp_vs_pytorch.py`
-
-### 9. 其他工具
-
-- `patch_scatternd.py`：`python3 zz_custom/scripts/patch_scatternd.py --onnx /workspace/zz_custom/mivolo_fp32.onnx`

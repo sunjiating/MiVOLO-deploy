@@ -15,10 +15,28 @@
 
 推理时若最后一批不足 `--batch`，不会复制补齐，而是按剩余真实数量执行。
 
-### 3. 导出 ONNX
+### 3. 导出 ONNX（多 Batch 支持）
 
-除了minolov2模型用zz_custom/scripts/export_to_onnx.py脚本
-其余模型全用zz_custom/scripts/export_mivolo_onnx.py脚本
+#### 3.1 MiVOLO / imdb / utk 家族
+
+新版 `zz_custom/scripts/export_mivolo_onnx.py` 默认导出 **动态 batch 维**，脚本会先执行一次 `forward` 并记录 `F.fold`/`col2im` 的空间尺寸，再触发 `torch.onnx.export`，因此即便张量 Batch 维是动态的，TensorRT 也能拿到 plugin 需要的静态 H/W。
+
+```bash
+python3 /workspace/zz_custom/scripts/export_mivolo_onnx.py \
+    --checkpoint /workspace/models/model_imdb_age_gender_4.22.pth.tar \
+    --output /workspace/zz_custom/model_imdb_age_gender_4.22.onnx \
+    --device cuda \
+    --precision fp16 \
+    --batch-size 4          # 仅用于 dummy 输入，Batch 维仍输出为动态
+```
+
+- **不要**带 `--static-batch`，否则 ONNX 首维会被固定成 1，后续 `trtexec --min/opt/maxShapes` 会报 “Static model does not take explicit shapes”。
+- 仍可在需要时显式指定 `--static-batch`，以兼容僵死 batch=1 的老流程。
+- 导出完成后可用 `python3 - <<'PY' ...` 检查 `graph.input[0].type.tensor_type.shape.dim[0].dim_param == "batch"` 来确认首维是动态的。
+
+#### 3.2 MinOLO v2
+
+仍使用 `export_to_onnx.py`：
 
 ```bash
 python3 zz_custom/scripts/export_to_onnx.py \
@@ -29,18 +47,45 @@ python3 zz_custom/scripts/export_to_onnx.py \
 
 可选 `--precision fp16`、`--static-batch` 等参数。
 
-### 4. 生成 TensorRT Engine
+### 3.5 编译 TensorRT Plugin (必须)
+
+由于模型中包含 TensorRT 不原生支持的 `Col2Im` (Fold) 算子，我们需要编译自定义 Plugin。
 
 ```bash
-LD_LIBRARY_PATH=/usr/local/tensorrt/TensorRT-10.12.0.36/lib:$LD_LIBRARY_PATH \
-/usr/local/tensorrt/TensorRT-10.12.0.36/bin/trtexec \
-    --onnx=/workspace/zz_custom/model_imdb_age_gender_4.22.onnx \
-    --saveEngine=/workspace/zz_custom/model_imdb_age_gender_4.22.plan \
-    --fp16 \
-    --minShapes=concat_input:1x3x224x224 \
-    --optShapes=concat_input:4x3x224x224 \
-    --maxShapes=concat_input:8x3x224x224
+mkdir -p zz_custom/tensorrt_plugin/build
+cd zz_custom/tensorrt_plugin/build
+cmake ..
+make -j
+cd ../../..
 ```
+
+编译产物位于 `zz_custom/tensorrt_plugin/build/libmivolo_plugin.so`。
+
+### 4. 生成 TensorRT Engine
+
+- Loader 需要能找到 plugin：`export LD_LIBRARY_PATH=...` **且**在 `trtexec` 中带上 `--staticPlugins`（或者旧版 `--plugins`）。
+- 只有当 ONNX Batch 维是动态时，`--min/opt/maxShapes` 才生效；否则会报 “Static model does not take explicit shapes since the shape ... will be determined by the model itself”。
+
+```bash
+export LD_LIBRARY_PATH=/usr/local/tensorrt/TensorRT-10.12.0.36/lib:$LD_LIBRARY_PATH
+/usr/local/tensorrt/TensorRT-10.12.0.36/bin/trtexec \
+    --onnx=/workspace/zz_custom/mivolo_fp32.onnx \
+    --saveEngine=/workspace/zz_custom/mivolo.plan \
+    --staticPlugins=/workspace/zz_custom/tensorrt_plugin/build/libmivolo_plugin.so \
+    --fp16 \
+    --minShapes=concat_input:1x6x384x384 \
+    --optShapes=concat_input:4x6x384x384 \
+    --maxShapes=concat_input:8x6x384x384
+```
+
+常见 batch 配置示例：`min=1`（单张调度）、`opt=4`（benchmark/线上默认）、`max=8`（容量上限）。请根据生产环境 batch 计划调整，并保持输入名称 `concat_input` 与 ONNX 一致。
+
+#### 多 Batch 导出 & 构建 Checklist
+
+1. **导出 ONNX**：使用 `export_mivolo_onnx.py`，不要带 `--static-batch`，确认首维 `dim_param="batch"`。
+2. **编译 plugin**：`zz_custom/tensorrt_plugin` 目录 `cmake && make`，得到 `libmivolo_plugin.so`。
+3. **构建 engine**：`trtexec` 设置 `--staticPlugins=...libmivolo_plugin.so` 和 `--min/opt/maxShapes=concat_input:<B>x3xHxW`。
+4. **运行/Benchmark**：推理侧通过 `LD_PRELOAD=libmivolo_plugin.so`（或在自定义加载器里注册 plugin），`mivolo_trt`/`mivolo_benchmark` 即可使用 `--batch N` 或 `--list` 多样本输入。
 
 ### 5. 编译 C++ 程序
 
@@ -53,12 +98,15 @@ cmake --build zz_custom/cpp/build -j
 
 ### 6. 运行 C++ 推理
 
+> 注意：含 `MivoloCol2Im` 的 engine 必须在运行时加载 plugin，可用 `LD_PRELOAD=.../libmivolo_plugin.so`（示例二）或在自定义 Runner 里通过 TensorRT plugin registry 注册。
+
 单样本（可选 `--batch N`，不足 N 时仍只会推理实际数量）：
 
 ```bash
 LD_LIBRARY_PATH=/usr/local/tensorrt/TensorRT-10.12.0.36/lib:$LD_LIBRARY_PATH \
+LD_PRELOAD=/workspace/zz_custom/tensorrt_plugin/build/libmivolo_plugin.so \
 ./zz_custom/cpp/build/mivolo_trt \
-    --engine /workspace/zz_custom/mivolo_v2.plan \
+    --engine /workspace/zz_custom/mivolo.plan \
     --image /workspace/MCDNOHA_SP001.jpg \
     --face 625 46 686 121 \
     --body 534 16 790 559 \
@@ -68,8 +116,9 @@ mivolo_v2模型也可仅输入--face, --without-persons但年龄可能会偏差
 
 ```bash
 LD_LIBRARY_PATH=/usr/local/tensorrt/TensorRT-10.12.0.36/lib:$LD_LIBRARY_PATH \
+LD_PRELOAD=/workspace/zz_custom/tensorrt_plugin/build/libmivolo_plugin.so \
 ./zz_custom/cpp/build/mivolo_trt \
-    --engine /workspace/zz_custom/model_imdb_age_gender_4.22.plan \
+    --engine /workspace/zz_custom/mivolo.plan \
     --image /workspace/MCDNOHA_SP001.jpg \
     --face 625 46 686 121 \
     --min-age 1 --max-age 95 --avg-age 48.0 \
@@ -95,9 +144,10 @@ model_imdb_age_gender_4.22 --min-age 1 --max-age 95 --avg-age 48.0
 
 ```bash
 LD_LIBRARY_PATH=/usr/local/tensorrt/TensorRT-10.12.0.36/lib:$LD_LIBRARY_PATH \
+LD_PRELOAD=/workspace/zz_custom/tensorrt_plugin/build/libmivolo_plugin.so \
 ./zz_custom/cpp/build/mivolo_trt \
-    --engine /workspace/zz_custom/mivolo_fp16.plan \
-    --list /workspace/samples.txt \
+    --engine /workspace/zz_custom/mivolo.plan \
+    --list /workspace/zz_custom/samples.txt \
     --batch 8 \
     --output /workspace/zz_custom/batch_results.json
 ```
@@ -111,14 +161,15 @@ LD_LIBRARY_PATH=/usr/local/tensorrt/TensorRT-10.12.0.36/lib:$LD_LIBRARY_PATH \
 /workspace/images/v1_face_only.jpg 180 50 250 150   # face-only 行只需 4 个数字
 ```
 
-如果列表总量不是 8 的倍数，最后一批会以真实样本数量（无复制）完成推理。若模型/参数未启用人体分支，也可以只保留人脸四个坐标，C++ 端会自动把缺失分支置零。
+确保 `mivolo_fp16.plan` 是按上文的动态 profile 构建的。若列表总量不是 8 的倍数，最后一批会以真实样本数量（无复制）完成推理。若模型/参数未启用人体分支，也可以只保留人脸四个坐标，C++ 端会自动把缺失分支置零。
 
 ### 7. Benchmark
 
 ```bash
 LD_LIBRARY_PATH=/usr/local/tensorrt/TensorRT-10.12.0.36/lib:$LD_LIBRARY_PATH \
+LD_PRELOAD=/workspace/zz_custom/tensorrt_plugin/build/libmivolo_plugin.so \
 ./zz_custom/cpp/build/mivolo_benchmark \
-    --engine /workspace/zz_custom/mivolo_v2.plan \
+    --engine /workspace/models/temp/mivolo_v2.plan \
     --image /workspace/MCDNOHA_SP001.jpg \
     --face 625 46 686 121 \
     --body 534 16 790 559 \
@@ -403,19 +454,16 @@ target_link_libraries(your_target
    - **现象**：`torch.onnx.export` 直接报错 `Exporting the operator 'aten::col2im'... not supported`。  
    - **尝试**：  
      - 升级 opset=18 仍然不支持；  
-     - 在脚本里注册自定义 symbolic（`register_custom_op_symbolic`）可生成 ONNX `Col2Im` 节点，但 TensorRT 解析时报 `checkCol2Im` 错误，因为其 parser 根本不了解该 op。  
-   - **最终方案**：完全避开 `col2im/fold`，按照其数学定义实现：  
-     1) 先把 `[B, C*k*k, L]` reshape 成 `[B*C, k*k, h_out, w_out]`；  
-     2) 用常量权重（one-hot kernel）做 `conv_transpose2d`，把每个 patch 投射回空间；  
-     3) 再对 `k*k` 个通道求和还原原始 feature map。  
-     - 该方法只依赖标准 `ConvTranspose`，TensorRT/ONNX 均原生支持，从根源上规避 `Col2Im`。
+     - 使用 `ConvTranspose` 模拟（会导致部分 padding/crop 问题，且不够优雅）。
+   - **最终方案**：实现自定义 TensorRT Plugin `MivoloCol2Im`。
+     1) 在导出脚本中注册 symbolic，将 `aten::col2im` 映射为自定义算子 `mivolo::MivoloCol2Im`，并包含必要的属性（output_size, kernel_size 等）。
+     2) 编写 C++ Plugin (继承 `IPluginV2DynamicExt`)，实现 CUDA Kernel 完成 `Col2Im` 的逆向累加逻辑。
+     3) 编译生成 `.so` 库，在 `trtexec` 时通过 `--plugins` 加载。
+     - 这种方式最原生、性能最好，且完全符合模型原始逻辑。
 
 2. **替代 `fold` 后出现行列错位**  
-   - **现象**：在 stride>1 的配置下，conv_transpose 的输出比目标大/小 1 像素，PyTorch/ONNX 精度验收失败。  
-   - **尝试**：  
-     - 直接裁剪为目标大小（简单但会丢失尾部 patch）；  
-     - 调整 padding，但步长组合较多，难以穷举。  
-   - **最终方案**：根据 `fold` 公式计算 `expected_h/w`，再推导出多余的 `extra_h/w`，用 `output_padding` 精确补偿；若仍有差异，则对末尾像素进行裁剪/补零，使其与 `output_size` 完全一致。这样在所有 kernel/stride=2/3 的组合下都和官方 `fold` 对齐。
+   - (已通过 Plugin 方案解决，不再需要手动对齐 Padding)
+
 
 3. **ScatterND “重复索引” 警告**  
    - **现象**：OnnxRuntime 跑对齐脚本时刷屏警告，怀疑后续某些 runtime 可能默认拒绝。  
@@ -446,6 +494,7 @@ target_link_libraries(your_target
 ## 方向是否有调整
 
 - 初期尝试保留原有 `fold` 运算，注册 `aten::col2im` symbolic；但因 TensorRT 缺少该算子且实现复杂，遂调整为直接替换 `fold` 的实现方式。  
+- 后期为了追求极致性能与优雅实现，又回到了 Custom Plugin 方案，成功实现了 `MivoloCol2Im` Plugin，解决了 TensorRT 原生不支持的问题。
 - 其余 pipeline（ONNX→TensorRT→C++）沿着既定计划推进，无需大幅转向。
 
 ## 最终实现总结

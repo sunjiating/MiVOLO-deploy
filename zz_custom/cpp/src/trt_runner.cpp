@@ -1,15 +1,13 @@
 #include "trt_runner.h"
-
 #include <cuda_fp16.h>
-
 #include <algorithm>
 #include <cstring>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
-#include <string>
 #include <vector>
 
+// --- 辅助函数定义区 (匿名命名空间) ---
 namespace {
 
 void check_cuda(cudaError_t status, const char* message) {
@@ -33,16 +31,11 @@ std::vector<char> load_file(const std::string& path) {
 
 size_t element_size(nvinfer1::DataType type) {
     switch (type) {
-        case nvinfer1::DataType::kFLOAT:
-            return 4;
-        case nvinfer1::DataType::kHALF:
-            return 2;
-        case nvinfer1::DataType::kINT32:
-            return 4;
-        case nvinfer1::DataType::kINT8:
-            return 1;
-        default:
-            throw std::runtime_error("Unsupported TensorRT data type");
+        case nvinfer1::DataType::kFLOAT: return 4;
+        case nvinfer1::DataType::kHALF: return 2;
+        case nvinfer1::DataType::kINT32: return 4;
+        case nvinfer1::DataType::kINT8: return 1;
+        default: return 4;
     }
 }
 
@@ -54,22 +47,24 @@ size_t volume(const nvinfer1::Dims& dims) {
     return vol;
 }
 
-uint16_t encode_half(__half h) {
+// 修复：安全的 float 转 half 辅助函数 (Host端)
+uint16_t float2half_bits(float f) {
+    __half h = __float2half(f);
     uint16_t bits;
     std::memcpy(&bits, &h, sizeof(uint16_t));
     return bits;
 }
 
-__half decode_half(uint16_t bits) {
+float half2float_bits(uint16_t bits) {
     __half h;
     std::memcpy(&h, &bits, sizeof(uint16_t));
-    return h;
+    return __half2float(h);
 }
 
 std::vector<uint16_t> to_half(const std::vector<float>& input) {
     std::vector<uint16_t> half(input.size());
     for (size_t i = 0; i < input.size(); ++i) {
-        half[i] = encode_half(__float2half(input[i]));
+        half[i] = float2half_bits(input[i]);
     }
     return half;
 }
@@ -77,15 +72,17 @@ std::vector<uint16_t> to_half(const std::vector<float>& input) {
 std::vector<float> from_half(const std::vector<uint16_t>& input) {
     std::vector<float> output(input.size());
     for (size_t i = 0; i < input.size(); ++i) {
-        output[i] = __half2float(decode_half(input[i]));
+        output[i] = half2float_bits(input[i]);
     }
     return output;
 }
 
 }  // namespace
 
+// --- 类实现 ---
+
 void TrtLogger::log(Severity severity, const char* msg) noexcept {
-    if (severity <= Severity::kWARNING) {
+    if (severity <= Severity::kERROR) {
         std::cerr << "[TensorRT] " << msg << std::endl;
     }
 }
@@ -93,17 +90,37 @@ void TrtLogger::log(Severity severity, const char* msg) noexcept {
 TrtRunner::TrtRunner(const std::string& engine_path) {
     auto engine_data = load_file(engine_path);
     runtime_ = nvinfer1::createInferRuntime(logger_);
-    if (!runtime_) {
-        throw std::runtime_error("Failed to create TensorRT runtime");
-    }
+    if (!runtime_) throw std::runtime_error("Failed to create runtime");
+    
     engine_ = runtime_->deserializeCudaEngine(engine_data.data(), engine_data.size());
-    if (!engine_) {
-        throw std::runtime_error("Failed to deserialize TensorRT engine");
-    }
+    if (!engine_) throw std::runtime_error("Failed to deserialize engine");
+    
     context_ = engine_->createExecutionContext();
-    if (!context_) {
-        throw std::runtime_error("Failed to create TensorRT execution context");
+    if (!context_) throw std::runtime_error("Failed to create context");
+
+    // === 修复开始：自动获取输入输出名称 ===
+    bool found_input = false;
+    bool found_output = false;
+
+    for (int i = 0; i < engine_->getNbIOTensors(); ++i) {
+        const char* name = engine_->getIOTensorName(i);
+        nvinfer1::TensorIOMode mode = engine_->getTensorIOMode(name);
+
+        if (mode == nvinfer1::TensorIOMode::kINPUT) {
+            input_name_ = name;
+            found_input = true;
+            std::cout << "[Info] Found Input Tensor: " << input_name_ << std::endl;
+        } else if (mode == nvinfer1::TensorIOMode::kOUTPUT) {
+            output_name_ = name; // 假设只有一个输出，如果有多个需要额外逻辑
+            found_output = true;
+            std::cout << "[Info] Found Output Tensor: " << output_name_ << std::endl;
+        }
     }
+
+    if (!found_input || !found_output) {
+        throw std::runtime_error("Could not automatically find input/output tensors");
+    }
+    // === 修复结束 ===
 
     input_type_ = engine_->getTensorDataType(input_name_.c_str());
     output_type_ = engine_->getTensorDataType(output_name_.c_str());
@@ -111,31 +128,11 @@ TrtRunner::TrtRunner(const std::string& engine_path) {
     input_dims_ = engine_->getTensorShape(input_name_.c_str());
     output_dims_ = engine_->getTensorShape(output_name_.c_str());
 
-    if (input_dims_.nbDims != 4) {
-        throw std::runtime_error("Unexpected input rank in TensorRT engine");
-    }
     channel_count_ = input_dims_.d[1];
     height_ = input_dims_.d[2];
     width_ = input_dims_.d[3];
 
-    nvinfer1::Dims sample_dims = input_dims_;
-    if (sample_dims.d[0] < 0) {
-        sample_dims.d[0] = 1;
-    }
-    if (!context_->setInputShape(input_name_.c_str(), sample_dims)) {
-        throw std::runtime_error("Failed to set initial input shape");
-    }
-    auto resolved_output = context_->getTensorShape(output_name_.c_str());
-    size_t total_output = volume(resolved_output);
-    if (sample_dims.d[0] <= 0) {
-        throw std::runtime_error("Invalid batch dimension in TensorRT engine");
-    }
-    output_features_ = static_cast<int>(total_output / sample_dims.d[0]);
-    if (output_features_ == 0) {
-        output_features_ = 1;
-    }
-
-    check_cuda(cudaStreamCreate(&stream_), "Failed to create CUDA stream");
+    check_cuda(cudaStreamCreate(&stream_), "Failed to create stream");
 }
 
 TrtRunner::~TrtRunner() {
@@ -143,105 +140,118 @@ TrtRunner::~TrtRunner() {
 }
 
 void TrtRunner::destroy() {
-    if (device_input_) {
-        cudaFree(device_input_);
-        device_input_ = nullptr;
-    }
-    if (device_output_) {
-        cudaFree(device_output_);
-        device_output_ = nullptr;
-    }
+    if (device_input_) cudaFree(device_input_);
+    if (device_output_) cudaFree(device_output_);
     delete context_;
-    context_ = nullptr;
     delete engine_;
-    engine_ = nullptr;
     delete runtime_;
-    runtime_ = nullptr;
-    if (stream_) {
-        cudaStreamDestroy(stream_);
-        stream_ = nullptr;
-    }
+    if (stream_) cudaStreamDestroy(stream_);
 }
 
 void TrtRunner::allocate_workspace(size_t input_bytes, size_t output_bytes) {
     if (input_bytes > input_allocation_) {
-        if (device_input_) {
-            cudaFree(device_input_);
-        }
-        check_cuda(cudaMalloc(&device_input_, input_bytes), "cudaMalloc input failed");
+        if (device_input_) cudaFree(device_input_);
+        check_cuda(cudaMalloc(&device_input_, input_bytes), "Malloc input");
         input_allocation_ = input_bytes;
     }
     if (output_bytes > output_allocation_) {
-        if (device_output_) {
-            cudaFree(device_output_);
-        }
-        check_cuda(cudaMalloc(&device_output_, output_bytes), "cudaMalloc output failed");
+        if (device_output_) cudaFree(device_output_);
+        check_cuda(cudaMalloc(&device_output_, output_bytes), "Malloc output");
         output_allocation_ = output_bytes;
     }
 }
 
-std::vector<float> TrtRunner::infer(const std::vector<float>& input, int batch_size) {
+// === 新增的高性能接口实现 ===
+
+bool TrtRunner::input_is_fp16() const {
+    return input_type_ == nvinfer1::DataType::kHALF;
+}
+
+void TrtRunner::ensure_gpu_memory(int batch_size) {
     nvinfer1::Dims dims = input_dims_;
     dims.d[0] = batch_size;
     if (!context_->setInputShape(input_name_.c_str(), dims)) {
         throw std::runtime_error("Failed to set input shape");
     }
-    auto actual_output_dims = context_->getTensorShape(output_name_.c_str());
 
+    // 这里需要用 volume 辅助函数
+    size_t input_vol = volume(dims);
+    auto out_dims = context_->getTensorShape(output_name_.c_str());
+    size_t output_vol = volume(out_dims);
+
+    // 这里需要用 element_size 辅助函数
+    size_t input_bytes = input_vol * element_size(input_type_);
+    size_t output_bytes = output_vol * element_size(output_type_);
+
+    allocate_workspace(input_bytes, output_bytes);
+}
+
+void TrtRunner::copy_to_device(const void* host_data, size_t size_bytes) {
+    check_cuda(cudaMemcpyAsync(device_input_, host_data, size_bytes, cudaMemcpyHostToDevice, stream_), "H2D Async");
+}
+
+bool TrtRunner::infer_async(int batch_size) {
+    nvinfer1::Dims dims = input_dims_;
+    dims.d[0] = batch_size;
+    context_->setInputShape(input_name_.c_str(), dims);
+
+    context_->setTensorAddress(input_name_.c_str(), device_input_);
+    context_->setTensorAddress(output_name_.c_str(), device_output_);
+
+    return context_->enqueueV3(stream_);
+}
+
+void TrtRunner::synchronize() {
+    check_cuda(cudaStreamSynchronize(stream_), "Stream Sync");
+}
+
+// === 原始接口 (保留兼容) ===
+std::vector<float> TrtRunner::infer(const std::vector<float>& input, int batch_size) {
+    // 1. 设置 Shape
+    nvinfer1::Dims dims = input_dims_;
+    dims.d[0] = batch_size;
+    context_->setInputShape(input_name_.c_str(), dims);
+    
+    // 2. 计算大小
     size_t input_elems = volume(dims);
-    size_t output_elems = volume(actual_output_dims);
-    size_t expected_input = static_cast<size_t>(batch_size) * channel_count_ * height_ * width_;
-    if (input.size() != expected_input) {
-        throw std::runtime_error("Input vector size mismatch with expected tensor shape");
-    }
-
+    auto out_dims = context_->getTensorShape(output_name_.c_str());
+    size_t output_elems = volume(out_dims);
+    
     size_t input_bytes = input_elems * element_size(input_type_);
     size_t output_bytes = output_elems * element_size(output_type_);
+    
     allocate_workspace(input_bytes, output_bytes);
 
-    std::vector<uint16_t> input_half;
+    // 3. 准备输入 (CPU转FP16如果需要)
     const void* host_input_ptr = nullptr;
+    std::vector<uint16_t> input_half_storage; 
 
     if (input_type_ == nvinfer1::DataType::kHALF) {
-        input_half = to_half(input);
-        host_input_ptr = input_half.data();
-    } else if (input_type_ == nvinfer1::DataType::kFLOAT) {
+        input_half_storage = to_half(input);
+        host_input_ptr = input_half_storage.data();
+    } else {
         host_input_ptr = input.data();
-    } else {
-        throw std::runtime_error("Unsupported input data type in TensorRT engine");
     }
 
-    check_cuda(cudaMemcpyAsync(device_input_, host_input_ptr, input_bytes, cudaMemcpyHostToDevice, stream_), "H2D copy failed");
+    // 4. H2D
+    check_cuda(cudaMemcpyAsync(device_input_, host_input_ptr, input_bytes, cudaMemcpyHostToDevice, stream_), "H2D");
 
-    if (!context_->setTensorAddress(input_name_.c_str(), device_input_)) {
-        throw std::runtime_error("Failed to set input tensor address");
-    }
-    if (!context_->setTensorAddress(output_name_.c_str(), device_output_)) {
-        throw std::runtime_error("Failed to set output tensor address");
-    }
+    // 5. Enqueue
+    context_->setTensorAddress(input_name_.c_str(), device_input_);
+    context_->setTensorAddress(output_name_.c_str(), device_output_);
+    context_->enqueueV3(stream_);
 
-    if (!context_->enqueueV3(stream_)) {
-        throw std::runtime_error("TensorRT enqueue failed");
-    }
-
-    std::vector<uint16_t> output_half;
+    // 6. D2H
     std::vector<float> output_float(output_elems);
-    void* host_output_ptr = nullptr;
+    std::vector<uint16_t> output_half(output_elems);
+    void* host_output_ptr = (output_type_ == nvinfer1::DataType::kHALF) ? (void*)output_half.data() : (void*)output_float.data();
 
+    check_cuda(cudaMemcpyAsync(host_output_ptr, device_output_, output_bytes, cudaMemcpyDeviceToHost, stream_), "D2H");
+    check_cuda(cudaStreamSynchronize(stream_), "Sync");
+
+    // 7. FP16转FP32如果需要
     if (output_type_ == nvinfer1::DataType::kHALF) {
-        output_half.resize(output_elems);
-        host_output_ptr = output_half.data();
-    } else if (output_type_ == nvinfer1::DataType::kFLOAT) {
-        host_output_ptr = output_float.data();
-    } else {
-        throw std::runtime_error("Unsupported output data type in TensorRT engine");
-    }
-
-    check_cuda(cudaMemcpyAsync(host_output_ptr, device_output_, output_bytes, cudaMemcpyDeviceToHost, stream_), "D2H copy failed");
-    check_cuda(cudaStreamSynchronize(stream_), "cudaStreamSynchronize failed");
-
-    if (output_type_ == nvinfer1::DataType::kHALF) {
-        output_float = from_half(output_half);
+        return from_half(output_half);
     }
     return output_float;
 }

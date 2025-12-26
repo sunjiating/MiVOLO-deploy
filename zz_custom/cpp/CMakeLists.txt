@@ -22,22 +22,22 @@ set(MIVOLO_COMMON_SRCS
     src/dataset.cpp
 )
 
-add_executable(mivolo_trt
-    src/main.cpp
-    ${MIVOLO_COMMON_SRCS}
-)
+# add_executable(mivolo_trt
+#     src/main.cpp
+#     ${MIVOLO_COMMON_SRCS}
+# )
 
 add_executable(mivolo_benchmark
     src/benchmark.cpp
     ${MIVOLO_COMMON_SRCS}
 )
 
-target_include_directories(mivolo_trt PRIVATE
-    ${TENSORRT_INCLUDE_DIR}
-    ${OpenCV_INCLUDE_DIRS}
-    ${CUDAToolkit_INCLUDE_DIRS}
-    ${CMAKE_CURRENT_SOURCE_DIR}/include
-)
+# target_include_directories(mivolo_trt PRIVATE
+#     ${TENSORRT_INCLUDE_DIR}
+#     ${OpenCV_INCLUDE_DIRS}
+#     ${CUDAToolkit_INCLUDE_DIRS}
+#     ${CMAKE_CURRENT_SOURCE_DIR}/include
+# )
 
 target_include_directories(mivolo_benchmark PRIVATE
     ${TENSORRT_INCLUDE_DIR}
@@ -53,5 +53,5 @@ set(MIVOLO_LINK_LIBS
     CUDA::cudart
 )
 
-target_link_libraries(mivolo_trt PRIVATE ${MIVOLO_LINK_LIBS})
+# target_link_libraries(mivolo_trt PRIVATE ${MIVOLO_LINK_LIBS})
 target_link_libraries(mivolo_benchmark PRIVATE ${MIVOLO_LINK_LIBS})

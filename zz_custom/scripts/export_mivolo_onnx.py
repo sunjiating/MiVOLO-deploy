@@ -315,6 +315,7 @@ def main() -> None:
         input_names=["concat_input"],
         output_names=["logits"],
         dynamic_axes=dynamic_axes,
+        dynamo=False,
     )
     print(f"Exported MiVOLO ONNX model -> {args.output}")
 
